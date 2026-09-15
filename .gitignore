@@ -1,0 +1,27 @@
+# Build intermediates. bin/x64 holds the shipped binaries and is committed.
+build/out/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Editor / OS noise
+.vs/
+*.user
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Hook / scanner state, not part of the project
+.mimosa/
+
+# User-supplied media. Never committed: the video is the user's own and is
+# usually third-party footage.
+media/
+*.mp4
+*.mkv
+*.mov
+
+# Runtime state captured during VM testing
+*.log

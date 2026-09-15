@@ -1,0 +1,22 @@
+# Normalise line endings on the way in, and pin the ones that matter on the
+# way out.
+#
+# The .cmd and .ps1 scripts are Windows-only and are parsed by cmd.exe and
+# Windows PowerShell. Committing them as LF would mean a clone with
+# core.autocrlf=false (Linux, or a Windows checkout that disabled it) yields
+# scripts whose labels and line continuation can misbehave. Pinning eol=crlf
+# here makes the checkout independent of the cloner's git config.
+* text=auto eol=lf
+
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# Never touch the shipped binaries. They are compared byte for byte against a
+# rebuild, so any newline or encoding translation would break that check.
+*.dll binary
+*.exe binary
+
+# The logs are UTF-16LE (the logger writes wide characters); git would
+# otherwise call them binary by accident and diff them badly.
+*.log -text

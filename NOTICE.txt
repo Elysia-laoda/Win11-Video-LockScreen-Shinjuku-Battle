@@ -1,0 +1,59 @@
+THIRD-PARTY NOTICES
+===================
+
+No third-party libraries are included in this package.
+
+  * The CRT is linked statically (/MT), so neither binary depends on
+    vcruntime140.dll or on any redistributable being installed.
+  * Imports are limited to Windows system DLLs, as reported by
+    `dumpbin /dependents` during the build:
+
+      overlay.exe              d3d11.dll, dcomp.dll, MFPlat.DLL,
+                               MFReadWrite.dll, ole32.dll, USER32.dll,
+                               SHELL32.dll, KERNEL32.dll, WINMM.dll
+      LogonVideoProvider.dll   USER32.dll, ADVAPI32.dll, KERNEL32.dll
+
+    Notably absent: vcruntime140, msvcp140, ucrtbase -- the CRT is inside.
+    build\build.cmd prints exactly these lists on every build, so the claim is
+    checkable rather than asserted.
+  * Nothing is vendored: no file under src/ came from anywhere else.
+
+
+Prior art
+---------
+
+The architecture -- a credential provider whose child process draws on the logon
+desktop -- was worked out by studying shittim-logon 1.2.1, a third-party
+logon-screen scene replacement. No code, assets or data from it are included
+here. What was taken is architectural, and it is recorded rather than hidden:
+
+  * the mount point is a credential provider, not a screensaver -- only the
+    former gets code inside LogonUI, and therefore onto the logon desktop
+  * the scene runs as a separate process launched by the provider, so that it
+    inherits that desktop
+  * Ctrl+Alt+F11 as the emergency stop
+  * "input makes the scene step aside, and it returns after a few seconds of
+    quiet" rather than exiting on the first keypress
+  * going silent, rather than failing, when no audio endpoint is available
+
+Two specific facts this project relies on came from its documentation and its
+binaries, after measurement had failed to settle them: that a signed-in lock
+screen is a different situation from the logon screen, and that audio from the
+logon session does not reach the speakers before a user session exists.
+
+
+Media
+-----
+
+No media is included. The video is supplied by the user, and must be H.264 in an
+MP4 container -- that is the codec Media Foundation makes available
+system-wide, and therefore the one that exists in the logon context. HEVC, MKV
+and AV1 depend on per-user Store extensions that are not visible there.
+The demo clip used during development is third-party footage and is deliberately
+not part of this repository.
+
+
+License
+-------
+
+GPL-3.0; see LICENSE. Copyright (C) 2026 Elysia-laoda.

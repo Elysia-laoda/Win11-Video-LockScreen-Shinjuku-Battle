@@ -1,0 +1,13 @@
+; Export list for the credential provider.
+;
+; A COM in-proc server must export these names undecorated, so the .def file is
+; load-bearing rather than cosmetic. PRIVATE keeps them out of the import
+; library, which is what a DLL with no consumers should do.
+;
+; Note: comments in a .def file use ';'. The '//' form is ignored with warning
+; LNK4017 on this toolchain.
+LIBRARY LogonVideoProvider
+
+EXPORTS
+    DllGetClassObject   PRIVATE
+    DllCanUnloadNow     PRIVATE
