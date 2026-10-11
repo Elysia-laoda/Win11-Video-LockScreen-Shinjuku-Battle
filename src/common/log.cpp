@@ -72,9 +72,31 @@ void Log(const wchar_t* channel, const wchar_t* fmt, ...) {
                        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
                        st.wMilliseconds, GetCurrentProcessId(), GetCurrentThreadId(),
                        session, body);
-  if (len > 0) {
+  if (len <= 0) {
+    CloseHandle(h);
+    return;
+  }
+
+  // UTF-8 with a byte-order mark, not UTF-16.
+  //
+  // The log used to be written as UTF-16LE with no BOM, which every text tool
+  // then read as single-byte characters: "Get-Content", "Select-String",
+  // "grep" and Notepad all showed the lines spaced out and misdecoded. A log
+  // that needs a flag to be read is a log nobody reads. The BOM is written
+  // once, when the file is created, which is what makes the reader pick UTF-8
+  // without being told.
+  LARGE_INTEGER size = {};
+  if (GetFileSizeEx(h, &size) && size.QuadPart == 0) {
     DWORD written = 0;
-    WriteFile(h, line, (DWORD)(len * sizeof(wchar_t)), &written, nullptr);
+    const BYTE bom[3] = {0xEF, 0xBB, 0xBF};
+    WriteFile(h, bom, sizeof(bom), &written, nullptr);
+  }
+
+  char utf8[4096] = {};
+  const int bytes = WideCharToMultiByte(CP_UTF8, 0, line, len, utf8, sizeof(utf8), nullptr, nullptr);
+  if (bytes > 0) {
+    DWORD written = 0;
+    WriteFile(h, utf8, (DWORD)bytes, &written, nullptr);
   }
   CloseHandle(h);
 }

@@ -27,7 +27,15 @@ class AudioPlayer {
   // Opens the reader's audio stream and starts an output voice. Returns false
   // when there is nothing to play or no device to play it into; the caller
   // continues without sound.
+  //
+  // Start() may be called again after Stop(): a playlist switches source files,
+  // and each file brings its own reader and its own audio format.
   bool Start(IMFSourceReader* reader, bool muted);
+
+  // Tears the engine and the output voice down and returns this object to the
+  // state it had before Start(). Safe when never started, and safe twice. The
+  // reader is not touched: it belongs to the caller.
+  void Stop();
 
   // Keeps roughly a second of audio queued ahead of the given presentation
   // time. Called once per video frame.

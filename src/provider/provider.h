@@ -1,8 +1,8 @@
 // Credential provider shell.
 //
-// Purpose: be loaded by LogonUI.exe and do nothing else. It is the load event
-// itself that we need, plus proof that a provider which enumerates zero
-// credentials does not disturb the built-in password provider.
+// Purpose (stage 1): be loaded by LogonUI.exe and do nothing else. It is the
+// load event itself that we need, plus proof that a provider which enumerates
+// zero credentials does not disturb the built-in password provider.
 //
 // The picture is deliberately not rendered here. Drawing happens in a separate
 // process, because a provider's own UI area is a small slot in LogonUI's

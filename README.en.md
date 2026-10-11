@@ -1,4 +1,4 @@
-# LogonVideo 1.0 · Video Wallpaper for the Windows 11 Logon Screen
+# LogonVideo 1.1 · Video Wallpaper for the Windows 11 Logon Screen
 
 [简体中文](README.md) | **English**
 
@@ -19,6 +19,59 @@ Replaces the background of the Windows 11 logon screen with a video.
 
 Rendering, audio, and the "step aside and come back" behaviour on the logon screen
 were all measured inside a virtual machine; see "Measured results".
+
+---
+
+## What changed in 1.1
+
+**Playlist.** `--file` may be given more than once; every file listed in
+`HKLM\SOFTWARE\LogonVideo\VideoPaths` (`REG_MULTI_SZ`) plays once and the last one
+**hands the screen back** instead of looping for ever. `PlayOrder` is `random` (the
+default) or `listed`; the shuffle happens once at startup and is written to the log, so
+which clip played can be checked afterwards. A single file keeps the old looping
+behaviour.
+
+**The emergency stop is no longer one-way.** `Ctrl+Alt+F11` now **parks the scene for
+15 minutes** (`HoldMinutes`, 1-1440) and it comes back on its own. 1.0 wrote the
+permanent flag `Disabled = 1`, so one accidental press -- or one stop during a test --
+kept the scene away at every later boot and every later lock, with a single log line as
+the only trace. `scripts\config.cmd disable` is now the only path that writes that flag.
+
+**One command-line entry point.** `scripts\config.cmd`:
+
+| Command | Effect |
+|---|---|
+| `config.cmd status` | Registration, both switches, each playlist entry and whether it exists, running processes, log tails |
+| `config.cmd enable` / `disable` | The permanent switch (administrator) |
+| `config.cmd hold [minutes]` | Park the scene for a while (administrator) |
+| `config.cmd videos <folder or file>` | Register every `.mp4`/`.m4v`/`.mov` in the folder as the playlist (administrator) |
+| `config.cmd order random|listed` | Playback order (administrator) |
+| `config.cmd exit-when-done 0|1` | Hand the screen back after the last entry (administrator) |
+| `config.cmd still [ms]` | Bake one frame of the video and set it as the lock screen image (administrator) |
+| `config.cmd still-clear` | Undo that (administrator) |
+| `config.cmd logs [file]` | Collect state, screens, media and logs into one file |
+
+**The lock screen picture follows.** Before the scene composites, and again after it
+leaves, the screen shows the operating system's own lock screen image; when the two are
+not the same picture the change between them is visible. `config.cmd still` bakes one
+frame through the **same fit function the live path uses**, writes a screen-sized JPEG
+and points `PersonalizationCSP` at it. It samples six positions and keeps the brightest,
+most coloured frame, because a video's first frame is often a fade-in from black.
+`config.cmd still-clear` restores what was there before.
+
+**A sturdier launch path.** Before starting the scene the provider checks that the
+overlay exists and that the video files really do (a missing entry is named in the log
+instead of quietly reducing the playlist); a scene that dies within 20 seconds is
+relaunched at most three times, five seconds apart, each attempt logged. The three
+intentional exits -- LogonUI gone, playlist finished, emergency park -- never trigger a
+relaunch.
+
+**Logs are UTF-8 with a BOM.** In 1.0 they were UTF-16LE without one, which every text
+tool read as single-byte characters.
+
+**New options.** `--order random|listed`, `--exit-when-done`, `--loop`,
+`--extract-still <bmp>` (bake a still and exit; no window, no D3D device),
+`--still-scan`, `--still-size WxH`.
 
 ---
 
@@ -43,8 +96,8 @@ Constraints that can be checked in the code:
 - **No third-party dependencies**: the CRT is linked statically and the import table
   holds nothing but Windows system DLLs (the list is in `NOTICE.txt`).
 - **No network access**: there is no URL, telemetry or call-back in either binary.
-- **Emergency stop**: `Ctrl+Alt+F11` on the logon screen. The disable flag
-  **persists** and survives a reboot.
+- **Emergency stop**: `Ctrl+Alt+F11` on the logon screen. The scene is parked for
+  15 minutes and returns on its own; `config.cmd disable` is the permanent switch.
 - **Off switch that does not depend on the logon screen**: `scripts\guest-stop-overlay.cmd`
   runs through vmrun, so it still works when the logon screen is covered or
   unresponsive.
@@ -62,11 +115,18 @@ The binaries must live in a directory **not writable by ordinary users** (any fi
 the logon path that can be swapped out is equivalent to SYSTEM code execution); the
 install script uses `C:\Program Files\`.
 
-1. Copy `bin\x64\` and `scripts\` to the target machine
-2. Prepare the video (see "Changing the video") at
-   `C:\ProgramData\LogonVideo\video.mp4`
-3. In `scripts\`, run `install.cmd` **as administrator**
+1. Unpack the whole package onto the target machine (`install.cmd` looks for the
+   binaries beside itself and in `..\bin\x64\`)
+2. Prepare the video (see "Changing the video"): a single file at
+   `C:\ProgramData\LogonVideo\video.mp4`, or several in
+   `C:\ProgramData\LogonVideo\videos\` registered with
+   `scripts\config.cmd videos C:\ProgramData\LogonVideo\videos`
+3. Run `scripts\install.cmd` **as administrator**; it stages both binaries, clears
+   both stop switches, checks the media and prints the armed state
 4. Lock the screen (`Win+L`) or reboot
+
+`scripts\config.cmd status` reports the state at any time: registration, both switches,
+each playlist entry and whether it exists, running processes, log tails.
 
 ## Changing the video
 
@@ -82,7 +142,16 @@ exits on its own.
 copy /y D:\clips\myvideo.mp4 "C:\ProgramData\LogonVideo\video.mp4"
 ```
 
-**Option 2: point at another path.** The registry value takes precedence over the
+**Option 2: a playlist.** Register several files; they play in the order given by
+`PlayOrder`, once each, and the screen is handed back after the last one.
+
+```
+scripts\config.cmd videos D:\clips            :: every .mp4/.m4v/.mov in the folder
+scripts\config.cmd order random               :: default
+scripts\config.cmd exit-when-done 1           :: the default when the list has more than one entry
+```
+
+**Option 3: point at another path.** The registry value takes precedence over the
 default location.
 
 ```
@@ -125,26 +194,35 @@ All values live under `HKLM\SOFTWARE\LogonVideo` (administrator rights required 
 
 | Value | Type | Effect |
 |---|---|---|
-| `VideoPath` | `REG_SZ` | Full path to the video. When absent, `%ProgramData%\LogonVideo\video.mp4` is used |
-| `Disabled` | `REG_DWORD` | Non-zero makes the provider refuse to launch the scene. Written by `Ctrl+Alt+F11`; cleared by `install.cmd` |
+| `VideoPaths` | `REG_MULTI_SZ` | The playlist, one file per entry |
+| `VideoPath` | `REG_SZ` | A single video, used when `VideoPaths` is absent |
+| `PlayOrder` | `REG_SZ` | `random` (default) or `listed` |
+| `ExitWhenDone` | `REG_DWORD` | 1 = hand the screen back after the list; 0 = loop. Default: 1 with more than one entry, 0 with one |
+| `Monitor` | `REG_DWORD` | Which screen to cover (0 = primary, N = the Nth; falls back to primary) |
+| `Disabled` | `REG_DWORD` | Permanent off. Only `config.cmd disable` writes it |
+| `HoldUntil` | `REG_QWORD` | When the emergency park expires, in Unix seconds; it lapses by itself |
+| `HoldMinutes` | `REG_DWORD` | Length of that park, default 15 |
 | `TestSound` | `REG_DWORD` | Non-zero makes the scene additionally play a Windows `.wav` through winmm, to separate "the audio path is broken" from "this environment is silent by nature". Diagnostic use |
 
 ## Emergency stop and uninstall
 
 | Method | Scope | Needs the logon screen working |
 |---|---|---|
-| `Ctrl+Alt+F11` on the logon screen | Disables and persists; survives reboot | Yes |
-| `scripts\guest-stop-overlay.cmd` (via vmrun) | Sets the suppression flag and ends the process | **No** |
+| `Ctrl+Alt+F11` on the logon screen | Steps aside at once and **parks for 15 minutes** (`HoldMinutes`); returns by itself | Yes |
+| `config.cmd hold N` (administrator) | Parks for N minutes; returns by itself | **No** |
+| `config.cmd disable` (administrator) | Off until `config.cmd enable` | **No** |
+| `scripts\guest-stop-overlay.cmd` (via vmrun) | Sets the permanent flag and ends the process | **No** |
 | `uninstall.cmd` as administrator | Removes everything | **No** |
-| Do nothing | Hard hand-back after `2 × video duration` | No |
+| Do nothing | The playlist ends and the screen is handed back | No |
 
-The last row is independent of input detection: whatever else goes wrong, the picture
-is handed back on its own.
+`Ctrl+Alt+F11` and the permanent switch are **two different things**: "not right now"
+and "not ever". 1.0 collapsed them into one permanent flag, so one accidental press on
+the logon screen -- or one stop during a test -- kept the scene away at every later boot
+and lock. The park's expiry is `HKLM\SOFTWARE\LogonVideo\HoldUntil` (Unix seconds),
+and `config.cmd status` renders it as minutes remaining and an expiry time.
 
-`Ctrl+Alt+F11` writes `HKLM\SOFTWARE\LogonVideo\Disabled = 1`, which works even when
-the logon screen is covered and neither mouse nor keyboard responds. **Running
-`install.cmd` again clears that flag**, so a single stop cannot leave later installs
-silently ineffective.
+The hand-back is still independent of input detection: with a playlist it is "the sum of
+all entries plus 60 seconds", while looping it is "entry duration times two".
 
 If the DLL is still held open by LogonUI when uninstalling, the script schedules it
 for deletion at the next boot — **so expect to reboot once after uninstalling**.
@@ -161,6 +239,10 @@ Both processes write to `C:\ProgramData\LogonVideo\logs\`:
 When investigating, use `grep` rather than `tail`: a leftover process's
 `presented N frames` lines flood the file and push the interesting lines out of
 `tail`'s window.
+
+Both files are UTF-8 with a BOM, so `Get-Content`, `Select-String`, `grep` and any editor
+read them without an encoding flag. `config.cmd logs` writes a single report file
+containing the state, the screens, the media list and both logs.
 
 ## Building from source
 
@@ -306,6 +388,35 @@ The provider really is loaded by LogonUI; returning zero credentials lets LogonU
 on normally; password sign-in still works after installing. `desktop=Winlogon` is the
 load-bearing fact — it determines which desktop the child process must inherit.
 
+**Playlist and persistence** (2026-10-11, in the VM)
+
+```
+provider: SetUsageScenario scenario=CPUS_LOGON desktop=Winlogon
+provider: launching 2 entries: order=random exitWhenDone=1
+provider: launched overlay pid=3616
+overlay : playlist: 2 entries, order=random, exitWhenDone=1, total 477717 ms:
+          ...\b-shinjuku.mp4 -> ...\a-kuxia.mp4     <- shuffled order, checkable afterwards
+overlay : playlist finished: 2 entries played; handing the screen back
+overlay : run end: decoded=1322 presented=1321 presentFailures=0 exit=playlist-complete
+```
+
+Those lines come from one round: the scene appeared by itself after a boot, played both
+clips once each, exited and handed the screen back. The same happens on `Win+L` in a
+signed-in session (`CPUS_UNLOCK_WORKSTATION`); the frame baked by `config.cmd still` is
+what the lock screen shows until the scene composites -- the same picture by construction.
+
+**Emergency park** (same round)
+
+```
+overlay : input: scene hidden ... keys=0x11,0xA2 chord=[ctrl=1 alt=0 f11=0]
+overlay : EMERGENCY STOP: Ctrl+Alt+F11 seen; parking the scene and handing back
+overlay : emergency stop: scene parked for 15 minutes (HoldUntil=1791712077)
+provider: not launching: parked by the emergency stop until 1791712077 ...
+```
+
+Parked through a reboot and still parked after it, with `Disabled` never written; cleared
+by the expiry or by `config.cmd enable` -- both paths measured.
+
 ## Layout
 
 ```
@@ -320,7 +431,9 @@ build\build.cmd        build script (with automatic import/export checks)
 src\common\            shared logging
 src\provider\          the credential provider
 src\overlay\           the scene process: D3D11 + DirectComposition + Media Foundation
-scripts\               install, uninstall, emergency stop, verification probes
+scripts\               install, uninstall, emergency stop, configuration entry point,
+                       verification probes
+  config.cmd / config.ps1  status, permanent switch, park, playlist, still, log report
 tools\                 byte-level / section-level binary comparison scripts
 ```
 
@@ -331,7 +444,8 @@ kept in the repository — every number in "Measured results" was produced by th
 
 | Script | Purpose |
 |---|---|
-| `install.cmd` / `uninstall.cmd` | Install / uninstall (with rollback and residue checks) |
+| `install.cmd` / `uninstall.cmd` | Install / uninstall (stages both binaries, arms the scene, checks the media, rollback and residue checks) |
+| `config.cmd` | State and every setting: permanent switch, park, playlist, order, still frame, log report |
 | `guest-probe.cmd` | Environment baseline: identity, processes, registration state, lock screen config, ARSO |
 | `guest-stop-overlay.cmd` | **Emergency stop**: sets the suppression flag and ends the process (independent of the logon screen) |
 | `guest-lock.cmd` | Locks the console to trigger the logon screen |
@@ -390,3 +504,13 @@ a different situation from the logon screen, and that audio from the logon sessi
 not reach the speakers before a user session exists — came from that project's
 documentation and binaries, consulted after measurement had failed to settle them. That
 fact is recorded in `NOTICE.txt` as well.
+
+Version 1.1 also studied that project's 2026 release, `shittim-logon 1.6.0`: its shipped
+`README.txt` and licence, and the documentation of its public source repository
+(`github.com/helloyork/shittim-logon`, MIT). Two of its conclusions shaped this version:
+**the lock screen picture has to come from the same camera as the live render** (or the
+change between the two is visible), and **on that desktop, drawing and input cannot be
+separated** (so this project keeps stepping aside on input instead of punching a
+click-through hole in a window region). The still-frame feature implements the first of
+those as a concept, not as code; the second is recorded here to explain why there is no
+click-through work in this project.

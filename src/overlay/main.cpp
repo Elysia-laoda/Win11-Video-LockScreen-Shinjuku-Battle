@@ -31,8 +31,18 @@
 #include <mfreadwrite.h>
 #include <mferror.h>
 
+#include <time.h>
+
+#include <algorithm>
+#include <random>
 #include <stdio.h>
 #include <string>
+#include <vector>
+
+// Writing the emergency-stop flag on Ctrl+Alt+F11.
+#pragma comment(lib, "advapi32.lib")
+// PlaySound, for the audio-path experiment.
+#pragma comment(lib, "winmm.lib")
 
 #include "../common/log.h"
 #include "audio.h"
@@ -51,10 +61,6 @@ using lv::Log;
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
-// Writing the emergency-stop flag on Ctrl+Alt+F11.
-#pragma comment(lib, "advapi32.lib")
-// PlaySound, for the audio-path experiment.
-#pragma comment(lib, "winmm.lib")
 
 namespace {
 
@@ -86,6 +92,125 @@ bool FindMediaWav(wchar_t* out, size_t cch) {
   swprintf_s(out, cch, L"C:\\Windows\\Media\\%s", found.cFileName);
   FindClose(search);
   return true;
+}
+
+// The one place the video-to-screen fit is decided.
+//
+// Both the live composition and the still-image export call this, because the
+// two are only interchangeable if they agree about the camera: the OS shows its
+// own picture before the scene composites and again after it leaves, and a
+// still that frames the video differently makes that switch visible.
+float FitScale(unsigned videoWidth, unsigned videoHeight, float monW, float monH) {
+  float scale = monW / (float)videoWidth;
+  const float byHeight = monH / (float)videoHeight;
+  if (byHeight < scale) scale = byHeight;
+  return scale;
+}
+
+// The rect of the monitor the scene is to cover: 0 means the primary one.
+RECT TargetMonitorRect(int monitorIndex) {
+  RECT target = {};
+  MONITORINFO mi = {};
+  mi.cbSize = sizeof(mi);
+  HMONITOR mon = nullptr;
+  if (monitorIndex > 0) {
+    FindMonitor find = {monitorIndex - 1, 0, nullptr};
+    EnumDisplayMonitors(nullptr, nullptr, &EnumMonitorProc, (LPARAM)&find);
+    mon = find.found;
+    if (!mon) {
+      Log(kChannel, L"monitor %d not present; using primary", monitorIndex);
+    }
+  }
+  if (!mon) mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  if (GetMonitorInfoW(mon, &mi)) {
+    target = mi.rcMonitor;
+  } else {
+    target = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+  }
+  return target;
+}
+
+// Bilinear resample of one BGRA frame onto a black canvas, at the same scale
+// and offsets the live composition uses. Rows are top-down, matching the frame
+// the decoder hands us.
+// How good a frame would look as a still: bright and colourful beats dark and
+// flat, which is the whole difference between a usable lock screen image and a
+// rectangle of black. Sampled coarsely -- this ranks frames, it does not
+// measure them.
+double ScoreFrame(const BYTE* src, int srcStride, int srcW, int srcH) {
+  double luma = 0.0;
+  int colourful = 0;
+  int n = 0;
+  for (int y = 0; y < srcH; y += 8) {
+    const BYTE* row = src + (size_t)y * srcStride;
+    for (int x = 0; x < srcW; x += 8) {
+      const BYTE b = row[(size_t)x * 4 + 0];
+      const BYTE g = row[(size_t)x * 4 + 1];
+      const BYTE r = row[(size_t)x * 4 + 2];
+      luma += (0.114 * b + 0.587 * g + 0.299 * r);
+      const int mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+      const int mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+      if (mx - mn > 30) colourful++;
+      n++;
+    }
+  }
+  if (n == 0) return 0.0;
+  luma /= n;
+  return luma + 80.0 * ((double)colourful / (double)n);
+}
+
+void ComposeStill(BYTE* dst, int dstStride, int dstW, int dstH, const BYTE* src, int srcStride,
+                  int srcW, int srcH, float scale, float offsetX, float offsetY) {
+  for (int y = 0; y < dstH; ++y) {
+    memset(dst + (size_t)y * dstStride, 0, (size_t)dstW * 4);
+  }
+  if (scale <= 0.0f || srcW <= 0 || srcH <= 0) return;
+
+  const int x0 = (int)(offsetX + 0.5f);
+  const int y0 = (int)(offsetY + 0.5f);
+  const int outW = (int)((float)srcW * scale + 0.5f);
+  const int outH = (int)((float)srcH * scale + 0.5f);
+
+  for (int y = 0; y < outH; ++y) {
+    const int dy = y0 + y;
+    if (dy < 0 || dy >= dstH) continue;
+    float sy = ((float)y + 0.5f) / scale - 0.5f;
+    int iy = (int)sy;
+    float fy = sy - (float)iy;
+    if (iy < 0) {
+      iy = 0;
+      fy = 0.0f;
+    }
+    int iy2 = iy + 1;
+    if (iy2 > srcH - 1) iy2 = srcH - 1;
+
+    BYTE* drow = dst + (size_t)dy * dstStride;
+    for (int x = 0; x < outW; ++x) {
+      const int dx = x0 + x;
+      if (dx < 0 || dx >= dstW) continue;
+      float sx = ((float)x + 0.5f) / scale - 0.5f;
+      int ix = (int)sx;
+      float fx = sx - (float)ix;
+      if (ix < 0) {
+        ix = 0;
+        fx = 0.0f;
+      }
+      int ix2 = ix + 1;
+      if (ix2 > srcW - 1) ix2 = srcW - 1;
+
+      const BYTE* p00 = src + (size_t)iy * srcStride + (size_t)ix * 4;
+      const BYTE* p10 = src + (size_t)iy * srcStride + (size_t)ix2 * 4;
+      const BYTE* p01 = src + (size_t)iy2 * srcStride + (size_t)ix * 4;
+      const BYTE* p11 = src + (size_t)iy2 * srcStride + (size_t)ix2 * 4;
+      BYTE* d = drow + (size_t)dx * 4;
+      for (int c = 0; c < 3; ++c) {
+        const float top = (float)p00[c] + ((float)p10[c] - (float)p00[c]) * fx;
+        const float bottom = (float)p01[c] + ((float)p11[c] - (float)p01[c]) * fx;
+        d[c] = (BYTE)(top + (bottom - top) * fy + 0.5f);
+      }
+      d[3] = 255;
+    }
+  }
 }
 
 // Plays a Windows .wav through winmm, looping, alongside the XAudio2 stream.
@@ -120,34 +245,107 @@ void PlayTestSound() {
 // The whole range is scanned even after a hit is found: the low bit is only
 // cleared for keys that are actually queried, so skipping would leave stale
 // edges to fire later.
-bool AnyKeyOrButtonJustPressed() {
-  bool hit = false;
+// One pass over the key table, used for every question about input in this
+// frame, because GetAsyncKeyState clears the low bit when it is read: asking
+// twice in one frame means the second asker sees nothing.
+//
+// "ctrl", "alt" and "f11" are true when the key is down *or* was pressed since
+// the last pass. Down alone is what a person produces (they hold a chord), but
+// an injected chord can arrive as three separate events that a 45 ms frame loop
+// never samples together -- and the escape hatch has to work for both.
+struct InputSample {
+  bool any = false;   // something was pressed since the last pass
+  bool ctrl = false;
+  bool alt = false;
+  bool f11 = false;
+  wchar_t keys[160] = {};  // the edge-triggering virtual keys, for the log
+};
+
+InputSample SampleInput() {
+  InputSample s;
+  size_t used = 0;
   for (int vk = 0x01; vk <= 0xFE; ++vk) {
-    if ((GetAsyncKeyState(vk) & 0x0001) != 0) hit = true;
+    const SHORT state = GetAsyncKeyState(vk);
+    const bool edge = (state & 0x0001) != 0;
+    const bool down = (state & 0x8000) != 0;
+    if (edge) {
+      s.any = true;
+      if (used + 8 < ARRAYSIZE(s.keys)) {
+        used += swprintf_s(s.keys + used, ARRAYSIZE(s.keys) - used, L"%s0x%02X",
+                           used ? L"," : L"", vk);
+      }
+    }
+    if (!edge && !down) continue;
+    // Both the generic and the left/right specific virtual keys, because which
+    // one carries the state depends on the keyboard and on how the key arrived.
+    if (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL) s.ctrl = true;
+    if (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU) s.alt = true;
+    if (vk == VK_F11) s.f11 = true;
   }
-  return hit;
+  return s;
 }
 
-// Persists the emergency stop so the scene cannot come back on the next lock.
-// The credential provider reads this before launching anything, which is what
-// makes Ctrl+Alt+F11 stick rather than just dismissing the current picture.
-void SetDisabledFlag() {
+// Minutes the emergency stop parks the scene for when HoldMinutes is unset.
+constexpr DWORD kDefaultHoldMinutes = 15;
+
+DWORD ReadRegistryDword(const wchar_t* name, DWORD fallback) {
+  DWORD value = 0;
+  DWORD cb = sizeof(value);
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\LogonVideo", name, RRF_RT_REG_DWORD, nullptr,
+                   &value, &cb) != ERROR_SUCCESS) {
+    return fallback;
+  }
+  return value;
+}
+
+// The emergency stop stands the scene down for a while, then lets it come back
+// on its own.
+//
+// It used to write the permanent HKLM\SOFTWARE\LogonVideo\Disabled flag, and
+// that flag means exactly what its name says. The consequence showed up in use:
+// a single press of Ctrl+Alt+F11 during a test silenced the scene at every
+// later boot and every later lock, permanently, with the only trace sitting in
+// one log line. On a machine whose whole point is that the picture is simply
+// there, a panic button must not be a one-way door.
+//
+// Ctrl+Alt+F11 therefore parks the scene for HoldMinutes (default 15). The
+// permanent switch still exists and is untouched by this path: scripts\disable.cmd
+// sets Disabled, scripts\enable.cmd clears it, scripts\status.cmd reports both.
+void SetEmergencyHold() {
+  DWORD minutes = ReadRegistryDword(L"HoldMinutes", kDefaultHoldMinutes);
+  if (minutes < 1) minutes = 1;
+  if (minutes > 1440) minutes = 1440;
+
   HKEY key = nullptr;
   if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\LogonVideo", 0, nullptr, 0, KEY_SET_VALUE,
                       nullptr, &key, nullptr) != ERROR_SUCCESS) {
-    Log(kChannel, L"could not open the registry key to persist the emergency stop");
+    Log(kChannel, L"emergency stop: could not open the registry key to park for %u minutes",
+        minutes);
     return;
   }
-  DWORD one = 1;
-  RegSetValueExW(key, L"Disabled", 0, REG_DWORD, (const BYTE*)&one, sizeof(one));
+  // Unix seconds in a QWORD: any script can read it and subtract, and the value
+  // survives a reboot without piling up other state.
+  LARGE_INTEGER until = {};
+  until.QuadPart = (LONGLONG)time(nullptr) + (LONGLONG)minutes * 60;
+  RegSetValueExW(key, L"HoldUntil", 0, REG_QWORD, (const BYTE*)&until.QuadPart,
+                 sizeof(until.QuadPart));
   RegCloseKey(key);
-  Log(kChannel, L"emergency stop persisted: HKLM\\SOFTWARE\\LogonVideo\\Disabled = 1");
+  Log(kChannel,
+      L"emergency stop: scene parked for %u minutes (HoldUntil=%lld); it returns by itself -- "
+      L"use scripts\\disable.cmd for a permanent off",
+      minutes, (long long)until.QuadPart);
 }
 
 struct Options {
-  std::wstring file;
+  // The playlist, in the order given. --file may repeat; --order random
+  // shuffles these once at startup, and the shuffled order is logged.
+  std::vector<std::wstring> files;
   std::wstring desktop;       // empty = whatever desktop the process starts on
   std::wstring saveFirstFrame;  // optional: write the first decoded frame as .bmp
+  std::wstring extractStill;    // optional: write a screen-sized still, then exit
+  int stillWidth = 0;   // canvas for --extract-still; 0 = ask the monitor
+  int stillHeight = 0;
+  bool stillScan = false;  // pick the best-looking frame instead of the first
   int monitor = 0;
   int seekMs = 0;       // skip this far into the stream before presenting
   bool mute = false;    // decode audio but send it nowhere audible
@@ -158,6 +356,9 @@ struct Options {
   int runSeconds = 0;   // 0 = until dismissed
   int runFrames = 0;    // 0 = until dismissed
   int logEveryFrames = 30;
+  bool randomOrder = false;   // shuffle the playlist before playing it
+  bool exitWhenDone = false;  // after the last entry, hand the screen back
+  bool loopPlaylist = false;  // repeat the whole playlist instead of ending
 };
 
 void LogHr(const wchar_t* what, HRESULT hr) {
@@ -173,11 +374,54 @@ bool ParseArgs(int argc, wchar_t** argv, Options* o) {
       return true;
     };
     if (a == L"--file") {
-      if (!next(&o->file)) return false;
+      // Repeatable: every --file adds one playlist entry, in the order given.
+      std::wstring v;
+      if (!next(&v)) return false;
+      o->files.push_back(v);
     } else if (a == L"--desktop") {
       if (!next(&o->desktop)) return false;
     } else if (a == L"--save-first-frame") {
       if (!next(&o->saveFirstFrame)) return false;
+    } else if (a == L"--extract-still") {
+      if (!next(&o->extractStill)) return false;
+    } else if (a == L"--still-scan") {
+      // Frame 0 of a video is often a fade-in, and a lock screen showing a
+      // black rectangle is worse than no still at all. With this, several
+      // positions are sampled and the brightest, most coloured frame wins.
+      o->stillScan = true;
+    } else if (a == L"--still-size") {
+      // WxH. Needed because the still may be baked from a session that has no
+      // display of its own (session 0 over WinRM), where the monitor rectangle
+      // this process can see is a placeholder rather than the real screen.
+      std::wstring v;
+      if (!next(&v)) return false;
+      unsigned w = 0, h = 0;
+      if (swscanf_s(v.c_str(), L"%ux%u", &w, &h) != 2 || w == 0 || h == 0) {
+        Log(kChannel, L"--still-size takes WxH, not '%s'", v.c_str());
+        return false;
+      }
+      o->stillWidth = (int)w;
+      o->stillHeight = (int)h;
+    } else if (a == L"--order") {
+      // random | listed. The provider forwards HKLM\SOFTWARE\LogonVideo\PlayOrder.
+      std::wstring v;
+      if (!next(&v)) return false;
+      if (_wcsicmp(v.c_str(), L"random") == 0) {
+        o->randomOrder = true;
+      } else if (_wcsicmp(v.c_str(), L"listed") == 0) {
+        o->randomOrder = false;
+      } else {
+        Log(kChannel, L"--order takes 'random' or 'listed', not '%s'", v.c_str());
+        return false;
+      }
+    } else if (a == L"--exit-when-done") {
+      // After the last entry has played, hand the screen back instead of
+      // looping. This is the playlist's whole point: two clips, then done.
+      o->exitWhenDone = true;
+      o->loopPlaylist = false;
+    } else if (a == L"--loop") {
+      o->loopPlaylist = true;
+      o->exitWhenDone = false;
     } else if (a == L"--monitor") {
       std::wstring v;
       if (!next(&v)) return false;
@@ -186,6 +430,12 @@ bool ParseArgs(int argc, wchar_t** argv, Options* o) {
       std::wstring v;
       if (!next(&v)) return false;
       o->seekMs = _wtoi(v.c_str());
+    } else if (a == L"--handback-seconds") {
+      // A blunt safety net, independent of input detection: however wrong the
+      // rest of this program is, the screen comes back after this long.
+      std::wstring v;
+      if (!next(&v)) return false;
+      o->handbackSeconds = _wtoi(v.c_str());
     } else if (a == L"--test-sound") {
       // Diagnostic: also play a Windows .wav through winmm, to tell a broken
       // audio path from an environment where nothing is audible.
@@ -218,18 +468,12 @@ bool ParseArgs(int argc, wchar_t** argv, Options* o) {
       if (!next(&v)) return false;
       o->logEveryFrames = _wtoi(v.c_str());
       if (o->logEveryFrames <= 0) o->logEveryFrames = 30;
-    } else if (a == L"--handback-seconds") {
-      // A blunt safety net, independent of input detection: however wrong the
-      // rest of this program is, the screen comes back after this long.
-      std::wstring v;
-      if (!next(&v)) return false;
-      o->handbackSeconds = _wtoi(v.c_str());
     } else {
       Log(kChannel, L"unknown argument: %s", a.c_str());
       return false;
     }
   }
-  return !o->file.empty();
+  return !o->files.empty();
 }
 
 // ---------------------------------------------------------------------------
@@ -306,8 +550,30 @@ class Overlay {
 
   bool Init(const Options& opt) {
     m_opt = opt;
+    m_playlist = opt.files;
 
-    if (!InitVideo()) return false;
+    // Every entry is opened once before anything is shown, so a playlist that
+    // cannot be played fails at startup with a log line rather than halfway
+    // through a lock screen.
+    if (!ScanPlaylist()) return false;
+
+    // Shuffled once here and written to the log: a random order that cannot be
+    // read back is indistinguishable from a bug the next time it is seen.
+    if (m_opt.randomOrder && m_playlist.size() > 1) {
+      std::mt19937 rng((unsigned)GetTickCount64());
+      std::shuffle(m_playlist.begin(), m_playlist.end(), rng);
+    }
+    wchar_t order[2048] = {};
+    for (size_t i = 0; i < m_playlist.size(); ++i) {
+      if (i) wcscat_s(order, L" -> ");
+      wcscat_s(order, m_playlist[i].c_str());
+    }
+    Log(kChannel, L"playlist: %zu entries, order=%s, exitWhenDone=%d, total %lld ms: %s",
+        m_playlist.size(), m_opt.randomOrder ? L"random" : L"listed", m_opt.exitWhenDone ? 1 : 0,
+        (long long)m_totalDurationMs, order);
+
+    m_index = 0;
+    if (!OpenVideo(m_playlist[0])) return false;
 
     // Started after the video type is negotiated, and deliberately not part of
     // the success path: a machine with no working output device still shows the
@@ -337,6 +603,7 @@ class Overlay {
     Log(kChannel, L"D3D11 device ok featureLevel=0x%04X warp=%d", (unsigned)level, m_warp ? 1 : 0);
 
     if (!CreateWindowAndComposition()) return false;
+    if (!BuildPipeline()) return false;
 
     WatcherOnParent();
 
@@ -380,8 +647,11 @@ class Overlay {
                         L"outlives the picture");
           // Deliberately abrupt: the point is to stop feeding audio to a device
           // nobody is watching, and every write to the log is already flushed.
+          // ExitProcess is declared noreturn, so this lambda needs no return
+          // statement: control cannot reach the end of it. (An explicit
+          // "return 0" here is dead code and MSVC says so -- and the build is
+          // meant to be silent.)
           ExitProcess(0);
-          return 0;
         },
         watch, 0, nullptr);
   }
@@ -393,8 +663,9 @@ class Overlay {
     int framesPresented = 0;
     m_lastInputTick = GetTickCount64();
 
-    Log(kChannel, L"run start: %ux%u %.3f fps, loop until dismissed (seconds=%d frames=%d)",
-        m_videoWidth, m_videoHeight, m_fps, m_opt.runSeconds, m_opt.runFrames);
+    Log(kChannel, L"run start: entry 1/%zu %ux%u %.3f fps exitWhenDone=%d (seconds=%d frames=%d)",
+        m_playlist.size(), m_videoWidth, m_videoHeight, m_fps, m_opt.exitWhenDone ? 1 : 0,
+        m_opt.runSeconds, m_opt.runFrames);
 
     while (!m_quit) {
       if (!PumpMessages()) break;
@@ -442,19 +713,55 @@ class Overlay {
       if (nextDue > now) Sleep((DWORD)(nextDue - now));
     }
 
-    if (m_emergencyStop) SetDisabledFlag();
+    if (m_emergencyStop) SetEmergencyHold();
 
     Log(kChannel, L"run end: decoded=%d presented=%d presentFailures=%d audioActive=%d "
                   L"audioSubmitted=%lld audioSamplesPlayed=%llu audioQueuedMs=%lld audioStatus=%s exit=%s",
         framesPresented, m_presentOk, m_presentFailures, m_audio.active() ? 1 : 0,
         m_audio.submitted(), m_audio.samplesPlayed(), m_audio.queuedMs(), m_audio.status(),
-        m_emergencyStop ? L"emergency-stop" : (m_quit ? L"dismissed" : L"budget"));
+        m_emergencyStop ? L"emergency-stop"
+                        : (!m_exitReason.empty() ? m_exitReason.c_str()
+                                                 : (m_quit ? L"dismissed" : L"budget")));
     return framesPresented > 0 ? 0 : 2;
   }
 
  private:
   // --- video ---------------------------------------------------------------
-  bool InitVideo() {
+
+  // Opens every playlist entry once, purely to find out whether it opens and
+  // how long it is. Nothing is drawn from these reads; the caller reopens the
+  // first entry for playback.
+  //
+  // Doing this up front is what turns "the second clip is missing or corrupt"
+  // into a startup failure with a log line, instead of a lock screen that goes
+  // black one clip in.
+  bool ScanPlaylist() {
+    for (size_t i = 0; i < m_playlist.size(); ++i) {
+      if (!OpenVideo(m_playlist[i])) {
+        Log(kChannel, L"playlist entry %zu cannot be opened: %s", i + 1, m_playlist[i].c_str());
+        return false;
+      }
+      m_durations.push_back(m_durationMs);
+      m_totalDurationMs += m_durationMs;
+      Log(kChannel, L"playlist entry %zu/%zu: %s (%ux%u, %.3f fps, %lld ms)", i + 1,
+          m_playlist.size(), m_playlist[i].c_str(), m_videoWidth, m_videoHeight, m_fps,
+          (long long)m_durationMs);
+    }
+    if (m_reader) {
+      m_reader->Release();
+      m_reader = nullptr;
+    }
+    return true;
+  }
+
+  // Opens one source file and negotiates its output type. Called once per
+  // playlist entry, plus once more for the first entry when playback starts.
+  bool OpenVideo(const std::wstring& path) {
+    if (m_reader) {
+      m_reader->Release();
+      m_reader = nullptr;
+    }
+
     HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
     if (FAILED(hr)) {
       LogHr(L"MFStartup", hr);
@@ -473,12 +780,19 @@ class Overlay {
     attrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
     attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, FALSE);
 
-    hr = MFCreateSourceReaderFromURL(m_opt.file.c_str(), attrs, &m_reader);
+    hr = MFCreateSourceReaderFromURL(path.c_str(), attrs, &m_reader);
     attrs->Release();
     if (FAILED(hr)) {
       LogHr(L"MFCreateSourceReaderFromURL", hr);
       return false;
     }
+
+    // Reset what the previous entry left behind, so a failed negotiation
+    // cannot inherit the last file's geometry.
+    m_videoWidth = 0;
+    m_videoHeight = 0;
+    m_fps = 0.0;
+    m_durationMs = 0;
 
     IMFMediaType* out = nullptr;
     if (SUCCEEDED(MFCreateMediaType(&out))) {
@@ -527,7 +841,7 @@ class Overlay {
       m_durationMs = (LONGLONG)(duration.uhVal.QuadPart / 10000);  // 100ns -> ms
     }
     Log(kChannel, L"media duration %lld ms; handback window %llu ms", m_durationMs,
-        HandbackMs());
+        (unsigned long long)(m_durationMs * 2));
 
     if (m_opt.seekMs > 0) {
       // Seeking exists so a frame from the middle of the file can be inspected.
@@ -570,17 +884,9 @@ class Overlay {
 
     if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
       if (sample) sample->Release();
-      // Loop: the scene is meant to sit there indefinitely. Audio is dropped
-      // at the same moment, otherwise the tail of the previous pass overlaps
-      // the head of the next one.
-      m_audio.Flush();
-      PROPVARIANT pos = {};
-      pos.vt = VT_I8;
-      pos.hVal.QuadPart = 0;
-      m_reader->SetCurrentPosition(GUID_NULL, pos);
-      m_loopCount++;
-      Log(kChannel, L"end of stream; looping (loop %d)", m_loopCount);
-      return true;
+      // One entry has finished. What happens next belongs to the playlist:
+      // move on, wrap, or hand the screen back.
+      return OnEndOfStream();
     }
     if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
       Log(kChannel, L"note: media type changed mid-stream");
@@ -614,6 +920,61 @@ class Overlay {
     sample->Release();
 
     m_lastTimestampMs = timestamp / 10000;
+    return true;
+  }
+
+  // Called when one playlist entry reaches its end. Returns false when the run
+  // ends here rather than continuing with another entry.
+  //
+  // The audio is dropped at every transition: the tail of the previous entry
+  // must not overlap the head of the next one, and each entry carries its own
+  // audio format.
+  bool OnEndOfStream() {
+    m_audio.Flush();
+
+    if (m_index + 1 < m_playlist.size()) {
+      Log(kChannel, L"end of entry %zu/%zu: %s", m_index + 1, m_playlist.size(),
+          m_playlist[m_index].c_str());
+      return SwitchTo(m_index + 1);
+    }
+
+    if (m_opt.exitWhenDone || !m_opt.loopPlaylist) {
+      Log(kChannel, L"playlist finished: %zu entr%s played; handing the screen back",
+          m_playlist.size(), m_playlist.size() == 1 ? L"y" : L"ies");
+      m_exitReason = L"playlist-complete";
+      return false;
+    }
+
+    m_loopCount++;
+    Log(kChannel, L"playlist loop %d: back to the first entry", m_loopCount);
+    return SwitchTo(0);
+  }
+
+  // Moves playback to another playlist entry: new reader, new audio, and a new
+  // composition pipeline when the geometry changed.
+  bool SwitchTo(size_t index) {
+    m_audio.Stop();
+
+    if (!OpenVideo(m_playlist[index])) {
+      Log(kChannel, L"cannot open playlist entry %zu: %s", index + 1, m_playlist[index].c_str());
+      m_exitReason = L"playlist-open-failed";
+      return false;
+    }
+    m_index = index;
+
+    if (m_videoWidth != m_builtWidth || m_videoHeight != m_builtHeight) {
+      Log(kChannel, L"entry geometry %ux%u differs from the running %ux%u; rebuilding the pipeline",
+          m_videoWidth, m_videoHeight, m_builtWidth, m_builtHeight);
+      if (!BuildPipeline()) {
+        m_exitReason = L"pipeline-rebuild-failed";
+        return false;
+      }
+    }
+
+    m_audio.Start(m_reader, m_opt.mute);
+    m_resyncPacing = true;
+    Log(kChannel, L"now playing entry %zu/%zu: %s", index + 1, m_playlist.size(),
+        m_playlist[index].c_str());
     return true;
   }
 
@@ -703,69 +1064,15 @@ class Overlay {
     }
 
     // Size to the requested monitor, falling back to the primary one.
-    RECT target = {};
-    MONITORINFO mi = {};
-    mi.cbSize = sizeof(mi);
-    HMONITOR mon = nullptr;
-    if (m_opt.monitor > 0) {
-      FindMonitor find = {m_opt.monitor - 1, 0, nullptr};
-      EnumDisplayMonitors(nullptr, nullptr, &EnumMonitorProc, (LPARAM)&find);
-      mon = find.found;
-      if (!mon) {
-        Log(kChannel, L"monitor %d not present; using primary", m_opt.monitor);
-      }
-    }
-    if (!mon) mon = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTOPRIMARY);
-    if (GetMonitorInfoW(mon, &mi)) {
-      target = mi.rcMonitor;
-    } else {
-      target = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    }
+    const RECT target = TargetMonitorRect(m_opt.monitor);
     Log(kChannel, L"window target rect %ld,%ld %ldx%ld", target.left, target.top,
         target.right - target.left, target.bottom - target.top);
 
-    // The swap chain is sized to the video, not to the screen.
-    //
-    // This is load-bearing: ID3D11DeviceContext::CopyResource requires source
-    // and destination to have identical dimensions, so a screen-sized back
-    // buffer can never receive a video-sized frame. It fails quietly, Present
-    // still succeeds, and the result is a black screen with a log that claims
-    // frames were presented. Scaling is left to DirectComposition instead,
-    // which does it on the GPU while compositing.
-    DXGI_SWAP_CHAIN_DESC1 sd = {};
-    sd.Width = m_videoWidth;
-    sd.Height = m_videoHeight;
-    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    sd.SampleDesc.Count = 1;
-    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.BufferCount = 2;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-    sd.Scaling = DXGI_SCALING_STRETCH;
-    sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-
-    IDXGIDevice* dxgiDevice = nullptr;
-    HRESULT hr = m_d3d->QueryInterface(IID_PPV_ARGS(&dxgiDevice));
-    if (FAILED(hr)) {
-      LogHr(L"QI IDXGIDevice", hr);
-      return false;
-    }
-    IDXGIAdapter* adapter = nullptr;
-    dxgiDevice->GetAdapter(&adapter);
-    IDXGIFactory2* factory = nullptr;
-    if (adapter) adapter->GetParent(IID_PPV_ARGS(&factory));
-
-    if (factory) {
-      hr = factory->CreateSwapChainForComposition(m_d3d, &sd, nullptr, &m_swapChain);
-      if (FAILED(hr)) LogHr(L"CreateSwapChainForComposition", hr);
-      factory->Release();
-    }
-    if (adapter) adapter->Release();
-    dxgiDevice->Release();
-    if (!m_swapChain) return false;
+    m_target = target;
 
     // DComp is driven by the same DXGI device that renders the swap chain.
     IDXGIDevice* dcompDeviceSource = nullptr;
-    hr = m_d3d->QueryInterface(IID_PPV_ARGS(&dcompDeviceSource));
+    HRESULT hr = m_d3d->QueryInterface(IID_PPV_ARGS(&dcompDeviceSource));
     if (FAILED(hr)) {
       LogHr(L"QI IDXGIDevice for DComp", hr);
       return false;
@@ -787,6 +1094,84 @@ class Overlay {
       LogHr(L"CreateVisual", hr);
       return false;
     }
+    hr = m_dcompTarget->SetRoot(m_visual);
+    if (FAILED(hr)) {
+      LogHr(L"SetRoot", hr);
+      return false;
+    }
+
+    m_captureForBmp = !m_opt.saveFirstFrame.empty();
+
+    // Position now, but stay hidden until a frame has actually been presented.
+    // Showing the window first would put a black rectangle over the screen for
+    // as long as the first decode takes, and would do so even if decoding then
+    // failed outright.
+    SetWindowPos(m_hwnd, HWND_TOPMOST, target.left, target.top, target.right - target.left,
+                 target.bottom - target.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    Log(kChannel, L"window positioned; hidden until the first frame is presented");
+    return true;
+  }
+
+  // --- composition ---------------------------------------------------------
+  //
+  // Builds everything whose size depends on the video: the swap chain, the
+  // CPU-writable upload texture, and the transform that fits the video inside
+  // the monitor.
+  //
+  // A playlist can change geometry between entries, and this has to be
+  // rebuildable for that reason. Two facts force the sizes:
+  //
+  //   The swap chain is sized to the video, not to the screen. This is
+  //   load-bearing: ID3D11DeviceContext::CopyResource requires source and
+  //   destination to have identical dimensions, so a screen-sized back buffer
+  //   can never receive a video-sized frame. It fails quietly, Present still
+  //   succeeds, and the result is a black screen with a log that claims frames
+  //   were presented. Scaling is left to DirectComposition instead, which does
+  //   it on the GPU while compositing.
+  bool BuildPipeline() {
+    DXGI_SWAP_CHAIN_DESC1 sd = {};
+    sd.Width = m_videoWidth;
+    sd.Height = m_videoHeight;
+    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 2;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    sd.Scaling = DXGI_SCALING_STRETCH;
+    sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+
+    // Retire the previous geometry's objects first: the visual must not keep a
+    // reference to a swap chain that is about to be replaced.
+    if (m_visual) m_visual->SetContent(nullptr);
+    if (m_swapChain) {
+      m_swapChain->Release();
+      m_swapChain = nullptr;
+    }
+    if (m_upload) {
+      m_upload->Release();
+      m_upload = nullptr;
+    }
+
+    IDXGIDevice* dxgiDevice = nullptr;
+    HRESULT hr = m_d3d->QueryInterface(IID_PPV_ARGS(&dxgiDevice));
+    if (FAILED(hr)) {
+      LogHr(L"QI IDXGIDevice", hr);
+      return false;
+    }
+    IDXGIAdapter* adapter = nullptr;
+    dxgiDevice->GetAdapter(&adapter);
+    IDXGIFactory2* factory = nullptr;
+    if (adapter) adapter->GetParent(IID_PPV_ARGS(&factory));
+
+    if (factory) {
+      hr = factory->CreateSwapChainForComposition(m_d3d, &sd, nullptr, &m_swapChain);
+      if (FAILED(hr)) LogHr(L"CreateSwapChainForComposition", hr);
+      factory->Release();
+    }
+    if (adapter) adapter->Release();
+    dxgiDevice->Release();
+    if (!m_swapChain) return false;
+
     hr = m_visual->SetContent(m_swapChain);
     if (FAILED(hr)) {
       LogHr(L"SetContent", hr);
@@ -797,11 +1182,10 @@ class Overlay {
     // result. Letterboxing rather than stretching: the source is 16:9 and
     // screens are often 16:10, and a stretched picture is immediately wrong in
     // a way bars are not.
+    const RECT target = m_target;
     const float monW = (float)(target.right - target.left);
     const float monH = (float)(target.bottom - target.top);
-    float scale = monW / (float)m_videoWidth;
-    float byHeight = monH / (float)m_videoHeight;
-    if (byHeight < scale) scale = byHeight;
+    const float scale = FitScale(m_videoWidth, m_videoHeight, monW, monH);
     const float offsetX = (monW - (float)m_videoWidth * scale) / 2.0f;
     const float offsetY = (monH - (float)m_videoHeight * scale) / 2.0f;
     D2D1_MATRIX_3X2_F transform = {};
@@ -817,32 +1201,20 @@ class Overlay {
     Log(kChannel, L"visual transform scale=%.4f offset=%.1f,%.1f (monitor %.0fx%.0f, video %ux%u)",
         scale, offsetX, offsetY, monW, monH, m_videoWidth, m_videoHeight);
 
-    hr = m_dcompTarget->SetRoot(m_visual);
-    if (FAILED(hr)) {
-      LogHr(L"SetRoot", hr);
-      return false;
-    }
     hr = m_dcomp->Commit();
     if (FAILED(hr)) {
       LogHr(L"Commit", hr);
       return false;
     }
 
-    // Now that the device exists, create the CPU-writable upload texture.
     hr = m_d3d->CreateTexture2D(&m_uploadDesc, nullptr, &m_upload);
     if (FAILED(hr)) {
       LogHr(L"CreateTexture2D(upload)", hr);
       return false;
     }
-    m_captureForBmp = !m_opt.saveFirstFrame.empty();
 
-    // Position now, but stay hidden until a frame has actually been presented.
-    // Showing the window first would put a black rectangle over the screen for
-    // as long as the first decode takes, and would do so even if decoding then
-    // failed outright.
-    SetWindowPos(m_hwnd, HWND_TOPMOST, target.left, target.top, target.right - target.left,
-                 target.bottom - target.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    Log(kChannel, L"window positioned; hidden until the first frame is presented");
+    m_builtWidth = m_videoWidth;
+    m_builtHeight = m_videoHeight;
     return true;
   }
 
@@ -854,17 +1226,19 @@ class Overlay {
       DispatchMessageW(&msg);
     }
 
+    // One sample per frame, shared by the escape hatch and by the input check.
+    const InputSample in = SampleInput();
+
     // Ctrl+Alt+F11: the escape hatch. Checked first so a stuck scene can always
     // be ended, whatever else is wrong.
-    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) &&
-        (GetAsyncKeyState(VK_F11) & 0x8000)) {
-      Log(kChannel, L"EMERGENCY STOP: Ctrl+Alt+F11 held; disabling and handing back");
+    if (in.ctrl && in.alt && in.f11) {
+      Log(kChannel, L"EMERGENCY STOP: Ctrl+Alt+F11 seen; parking the scene and handing back");
       m_emergencyStop = true;
       m_quit = true;
       return false;
     }
 
-    const bool input = AnyKeyOrButtonJustPressed();
+    const bool input = in.any;
     const ULONGLONG now = GetTickCount64();
     if (input) m_lastInputTick = now;
 
@@ -887,7 +1261,11 @@ class Overlay {
       if (!m_hidden && input) {
         ShowOverlayWindow(false);
         m_hidden = true;
-        Log(kChannel, L"input: scene hidden (returns after %d ms of quiet)", m_opt.restoreAfterMs);
+        Log(kChannel,
+            L"input: scene hidden (returns after %d ms of quiet) keys=%s chord=[ctrl=%d alt=%d "
+            L"f11=%d]",
+            m_opt.restoreAfterMs, in.keys[0] ? in.keys : L"(none)", in.ctrl ? 1 : 0, in.alt ? 1 : 0,
+            in.f11 ? 1 : 0);
       } else if (m_hidden && now - m_lastInputTick >= (ULONGLONG)m_opt.restoreAfterMs) {
         ShowOverlayWindow(true);
         m_hidden = false;
@@ -947,6 +1325,17 @@ class Overlay {
   ULONGLONG HandbackMs() const {
     if (m_opt.handbackSeconds < 0) return 0;
     if (m_opt.handbackSeconds > 0) return (ULONGLONG)m_opt.handbackSeconds * 1000;
+
+    // A playlist that ends by design is budgeted as "every entry once, plus a
+    // minute of slack for decode stalls". It normally hands back on its own
+    // long before this fires; the window exists so that a stalled decode can
+    // still not keep the screen forever.
+    if (m_opt.exitWhenDone) {
+      if (m_totalDurationMs > 0) return (ULONGLONG)m_totalDurationMs + 60000ull;
+      return 0;
+    }
+
+    // Looping: two full passes of the entry, as before.
     if (m_durationMs > 0) return (ULONGLONG)m_durationMs * 2;
     return 0;  // duration unknown; input detection remains the only exit
   }
@@ -985,6 +1374,13 @@ class Overlay {
   LONGLONG m_lastTimestampMs = 0;
   int m_loopCount = 0;
   int m_firstPitchLogged = 0;
+  std::vector<std::wstring> m_playlist;  // in playback order, after any shuffle
+  std::vector<LONGLONG> m_durations;
+  size_t m_index = 0;
+  LONGLONG m_totalDurationMs = 0;
+  std::wstring m_exitReason;
+  RECT m_target = {};
+  unsigned m_builtWidth = 0, m_builtHeight = 0;
   bool m_quit = false;
   bool m_emergencyStop = false;
   bool m_hidden = false;
@@ -999,6 +1395,186 @@ class Overlay {
   BYTE* m_lastFrameBgra = nullptr;
   size_t m_lastFrameBgraBytes = 0;
 };
+
+// --extract-still: decode one frame and write it composed exactly the way the
+// live overlay composes it on the target monitor, then exit.
+//
+// This exists for the seam. The OS's own picture is what is on screen before
+// the scene composites and again after it leaves; if that picture and the live
+// render do not come from the same geometry, the switch between them is
+// visible. The still is therefore produced by the same fit function as the live
+// path -- a second renderer of one camera rather than a screenshot.
+bool ExtractStill(const Options& opt) {
+  HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+  if (FAILED(hr)) {
+    LogHr(L"MFStartup", hr);
+    return false;
+  }
+
+  IMFAttributes* attrs = nullptr;
+  IMFSourceReader* reader = nullptr;
+  IMFMediaType* out = nullptr;
+  IMFSample* sample = nullptr;
+  bool ok = false;
+  UINT width = 0, height = 0;
+
+  do {
+    if (FAILED(hr = MFCreateAttributes(&attrs, 2))) {
+      LogHr(L"MFCreateAttributes", hr);
+      break;
+    }
+    attrs->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+    attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, FALSE);
+    if (FAILED(hr = MFCreateSourceReaderFromURL(opt.files[0].c_str(), attrs, &reader))) {
+      LogHr(L"MFCreateSourceReaderFromURL", hr);
+      break;
+    }
+    if (SUCCEEDED(MFCreateMediaType(&out))) {
+      out->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+      out->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+      if (FAILED(hr = reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr,
+                                                  out))) {
+        LogHr(L"SetCurrentMediaType(RGB32)", hr);
+        break;
+      }
+    }
+    IMFMediaType* actual = nullptr;
+    if (SUCCEEDED(reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &actual))) {
+      MFGetAttributeSize(actual, MF_MT_FRAME_SIZE, &width, &height);
+      actual->Release();
+    }
+    if (width == 0 || height == 0) {
+      Log(kChannel, L"extract-still: no video geometry");
+      break;
+    }
+
+    // Where to look. A video's first frame is frequently a fade-in, and a lock
+    // screen showing a black rectangle is worse than no still at all, so with
+    // --still-scan several positions are sampled and the best one wins.
+    LONGLONG durationMs = 0;
+    PROPVARIANT dur = {};
+    if (SUCCEEDED(reader->GetPresentationAttribute((DWORD)MF_SOURCE_READER_MEDIASOURCE,
+                                                   MF_PD_DURATION, &dur)) &&
+        dur.vt == VT_UI8) {
+      durationMs = (LONGLONG)(dur.uhVal.QuadPart / 10000);
+      PropVariantClear(&dur);
+    }
+
+    std::vector<LONGLONG> seeks;
+    if (opt.stillScan && durationMs > 7000) {
+      for (int i = 1; i <= 6; ++i) seeks.push_back(durationMs * i / 7);
+    } else {
+      seeks.push_back(opt.seekMs > 0 ? (LONGLONG)opt.seekMs : 0);
+    }
+
+    const RECT target = TargetMonitorRect(opt.monitor);
+    int dstW = (int)(target.right - target.left);
+    int dstH = (int)(target.bottom - target.top);
+    if (opt.stillWidth > 0 && opt.stillHeight > 0) {
+      dstW = opt.stillWidth;
+      dstH = opt.stillHeight;
+    }
+    const float scale = FitScale(width, height, (float)dstW, (float)dstH);
+    const float offsetX = ((float)dstW - (float)width * scale) / 2.0f;
+    const float offsetY = ((float)dstH - (float)height * scale) / 2.0f;
+
+    std::vector<BYTE> best;
+    double bestScore = -1.0;
+    LONGLONG bestAt = 0;
+
+    for (size_t s = 0; s < seeks.size(); ++s) {
+      if (seeks[s] > 0) {
+        PROPVARIANT pos = {};
+        pos.vt = VT_I8;
+        pos.hVal.QuadPart = seeks[s] * 10000;
+        reader->SetCurrentPosition(GUID_NULL, pos);
+      }
+
+      // The reads after a seek are not always pictures: a type change or a gap
+      // comes back as a null sample, so this keeps reading until it has a frame
+      // or the stream ends.
+      IMFSample* frame = nullptr;
+      for (int tries = 0; tries < 240 && !frame; ++tries) {
+        DWORD flags = 0;
+        LONGLONG ts = 0;
+        IMFSample* s2 = nullptr;
+        if (FAILED(hr = reader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr,
+                                           &flags, &ts, &s2))) {
+          LogHr(L"ReadSample(still)", hr);
+          break;
+        }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+          if (s2) s2->Release();
+          break;
+        }
+        if (s2) frame = s2;
+      }
+      if (!frame) {
+        Log(kChannel, L"extract-still: no frame at %lld ms", (long long)seeks[s]);
+        continue;
+      }
+
+      IMFMediaBuffer* buffer = nullptr;
+      BYTE* src = nullptr;
+      LONG pitch = 0;
+      IMF2DBuffer* as2d = nullptr;
+      if (FAILED(hr = frame->GetBufferByIndex(0, &buffer))) {
+        LogHr(L"GetBufferByIndex", hr);
+        frame->Release();
+        continue;
+      }
+      if (FAILED(hr = buffer->QueryInterface(IID_PPV_ARGS(&as2d))) ||
+          FAILED(hr = as2d->Lock2D(&src, &pitch))) {
+        LogHr(L"Lock2D(still)", hr);
+        buffer->Release();
+        frame->Release();
+        continue;
+      }
+
+      const BYTE* srcTop = src;
+      LONG srcPitch = pitch;
+      if (pitch < 0) {
+        srcTop = src + (LONGLONG)pitch * ((LONG)height - 1);
+        srcPitch = -pitch;
+      }
+
+      const double score = ScoreFrame(srcTop, (int)srcPitch, (int)width, (int)height);
+      Log(kChannel, L"extract-still: candidate at %lld ms scored %.1f", (long long)seeks[s], score);
+      if (score > bestScore) {
+        bestScore = score;
+        bestAt = seeks[s];
+        best.assign((size_t)dstW * (size_t)dstH * 4, 0);
+        ComposeStill(best.data(), dstW * 4, dstW, dstH, srcTop, (int)srcPitch, (int)width,
+                     (int)height, scale, offsetX, offsetY);
+      }
+
+      as2d->Unlock2D();
+      as2d->Release();
+      buffer->Release();
+      frame->Release();
+    }
+
+    if (best.empty()) {
+      Log(kChannel, L"extract-still: no frame could be composed");
+      break;
+    }
+
+    Log(kChannel,
+        L"extract-still: picked the frame at %lld ms (score %.1f) of %ux%u -> %dx%d canvas "
+        L"scale=%.4f offset=%.1f,%.1f -> %s",
+        (long long)bestAt, bestScore, width, height, dstW, dstH, scale, offsetX, offsetY,
+        opt.extractStill.c_str());
+    WriteBmp(opt.extractStill, best.data(), (UINT)dstW, (UINT)dstH);
+    ok = true;
+  } while (false);
+
+  if (sample) sample->Release();
+  if (out) out->Release();
+  if (attrs) attrs->Release();
+  if (reader) reader->Release();
+  MFShutdown();
+  return ok;
+}
 
 }  // namespace
 
@@ -1016,11 +1592,21 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
 
   Options opt;
   if (!ParseArgs(argc, argv, &opt)) {
-    Log(kChannel, L"usage: overlay.exe --file <video> [--seconds N] [--frames N] "
-                  L"[--monitor N] [--desktop <name>] [--parent-pid N] [--mute] "
-                  L"[--restore-after-ms N] [--save-first-frame <bmp>]");
+    Log(kChannel, L"usage: overlay.exe --file <video> [--file <video> ...] "
+                  L"[--order random|listed] [--exit-when-done] [--loop] [--seconds N] "
+                  L"[--frames N] [--monitor N] [--desktop <name>] [--parent-pid N] [--mute] "
+                  L"[--restore-after-ms N] [--save-first-frame <bmp>] [--extract-still <bmp>] "
+                  L"[--still-size WxH]");
     LocalFree(argv);
     return 1;
+  }
+
+  // --extract-still needs no window, no D3D device and no instance mutex: it
+  // decodes one frame and leaves. Handled before any of those exist.
+  if (!opt.extractStill.empty()) {
+    const bool ok = ExtractStill(opt);
+    LocalFree(argv);
+    return ok ? 0 : 3;
   }
 
   // One scene at a time, and the ownership lives here rather than in the
@@ -1036,8 +1622,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
   // Not closed on purpose: the OS releases it when this process ends, however
   // it ends, including the abrupt exit from the parent watcher.
 
-  Log(kChannel, L"=== overlay start file=%s desktop=%s", opt.file.c_str(),
-      opt.desktop.empty() ? L"(inherited)" : opt.desktop.c_str());
+  Log(kChannel, L"=== overlay start files=%zu first=%s desktop=%s", opt.files.size(),
+      opt.files[0].c_str(), opt.desktop.empty() ? L"(inherited)" : opt.desktop.c_str());
 
   HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   if (FAILED(hr)) {

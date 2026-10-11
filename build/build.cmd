@@ -1,6 +1,6 @@
 @echo off
-REM Build both binaries. x64 only: LogonUI on a 64-bit install is a 64-bit
-REM process, so a 32-bit provider would never be loaded.
+REM Build the credential provider. x64 only: LogonUI on a 64-bit install is a
+REM 64-bit process, so a 32-bit provider would never be loaded.
 REM
 REM The CRT is linked statically (/MT) on purpose. A dynamically linked CRT
 REM would add a vcruntime140.dll dependency to a DLL that must load inside the

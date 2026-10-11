@@ -42,6 +42,27 @@ screen is a different situation from the logon screen, and that audio from the
 logon session does not reach the speakers before a user session exists.
 
 
+shittim-logon 1.6.0 (2026)
+---------------------------
+
+The later package of the same project was read for its shipped README.txt and
+licence, and its public source repository (github.com/helloyork/shittim-logon,
+MIT) for its documentation. Two of its conclusions shaped version 1.1:
+
+  * the picture the operating system shows before the scene composites has to
+    come from the same camera as the live render, or the change between them is
+    visible -- which is why --extract-still goes through the same fit function
+    as the live path rather than being a screenshot;
+  * on that desktop, drawing and input cannot be separated: whatever the scene
+    is allowed to draw over, it also swallows clicks on. This project therefore
+    keeps stepping aside on input, and deliberately does not attempt a
+    click-through region.
+
+No code, assets or data from 1.6.0 are included; the distribution is not
+redistributed and its licence (which forbids reverse engineering) was respected
+-- only its shipped documentation and its public repository were read.
+
+
 Media
 -----
 
@@ -49,11 +70,3 @@ No media is included. The video is supplied by the user, and must be H.264 in an
 MP4 container -- that is the codec Media Foundation makes available
 system-wide, and therefore the one that exists in the logon context. HEVC, MKV
 and AV1 depend on per-user Store extensions that are not visible there.
-The demo clip used during development is third-party footage and is deliberately
-not part of this repository.
-
-
-License
--------
-
-GPL-3.0; see LICENSE. Copyright (C) 2026 Elysia-laoda.

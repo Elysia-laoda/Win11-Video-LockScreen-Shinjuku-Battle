@@ -149,12 +149,38 @@ class VoiceCallback final : public IXAudio2VoiceCallback {
   AudioPlayer* m_owner;
 };
 
-AudioPlayer::~AudioPlayer() {
-  if (m_voice) static_cast<IXAudio2SourceVoice*>(m_voice)->DestroyVoice();
-  if (m_master) static_cast<IXAudio2MasteringVoice*>(m_master)->DestroyVoice();
-  if (m_engine) static_cast<IXAudio2*>(m_engine)->Release();
+void AudioPlayer::Stop() {
+  if (m_voice) {
+    static_cast<IXAudio2SourceVoice*>(m_voice)->DestroyVoice();
+    m_voice = nullptr;
+  }
+  if (m_master) {
+    static_cast<IXAudio2MasteringVoice*>(m_master)->DestroyVoice();
+    m_master = nullptr;
+  }
+  if (m_engine) {
+    static_cast<IXAudio2*>(m_engine)->Release();
+    m_engine = nullptr;
+  }
   delete static_cast<VoiceCallback*>(m_callback);
+  m_callback = nullptr;
+
+  // Buffers removed together with the voice are never reported through
+  // OnBufferEnd, so this is what actually frees them.
   ReleaseAll();
+
+  m_active = false;
+  m_reader = nullptr;
+  m_muted = false;
+  m_queuedMs = 0;
+  m_submitted = 0;
+  m_headPositionMs = 0;
+  m_lastEndpointCheck = 0;
+  wcscpy_s(m_status, L"not started");
+}
+
+AudioPlayer::~AudioPlayer() {
+  Stop();
   delete[] m_outstanding;
   if (m_lockReady) DeleteCriticalSection(&m_lock);
 }
@@ -220,8 +246,12 @@ bool AudioPlayer::Start(IMFSourceReader* reader, bool muted) {
   wfx.nAvgBytesPerSec = rate * wfx.nBlockAlign;
   m_avgBytesPerSec = wfx.nAvgBytesPerSec;
 
-  InitializeCriticalSection(&m_lock);
-  m_lockReady = true;
+  // First Start() only: a playlist calls this once per file, and a second
+  // InitializeCriticalSection on the same object is undefined.
+  if (!m_lockReady) {
+    InitializeCriticalSection(&m_lock);
+    m_lockReady = true;
+  }
 
   IXAudio2* engine = nullptr;
   hr = XAudio2Create(&engine, 0, XAUDIO2_DEFAULT_PROCESSOR);
@@ -292,6 +322,11 @@ bool AudioPlayer::Start(IMFSourceReader* reader, bool muted) {
 }
 
 void AudioPlayer::Pump(LONGLONG videoTimestampMs) {
+  // The video's presentation time is not what bounds the queue: the queue's own
+  // depth does, and it is measured in milliseconds of submitted audio, which is
+  // the same unit. The parameter is kept because the caller is the frame loop
+  // and a future drift correction will need it -- see the sync line in the log.
+  (void)videoTimestampMs;
   if (!m_active || !m_reader) return;
 
   IXAudio2SourceVoice* voice = static_cast<IXAudio2SourceVoice*>(m_voice);
