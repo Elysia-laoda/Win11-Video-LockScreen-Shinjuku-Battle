@@ -336,8 +336,20 @@ no polling, no decision branch.
   `audioSamplesPlayed` climbing in real time), and both were inaudible; both made
   about a second of sound at the moment of signing in. Two independent paths suppressed
   at once points to the environment: audio from a process in the logon session is not
-  routed to the speakers until a user session exists. So **sound is available only on
-  the lock screen after signing in.**
+  routed to the speakers until a user session exists.
+- **The rule is "is there an authenticated session", not "what does the screen look
+  like".** Re-measured 2026-10-11 through a host-side WASAPI loopback: the
+  unauthenticated logon screen is digital silence at the host mixer (four loopback
+  devices, peak 0.0 / -180 dBFS, while the guest's sample counter kept rising), and the
+  same code on a signed-in lock screen reads peak 0.985 / RMS -7.4 dBFS.
+  The "the logon screen made sound" observed on 2026-11-19 was **not a breakthrough**:
+  that machine has **ARSO (automatic restart sign-on)** armed -- a Windows Update restart
+  stamped `AutoLogonSID`, and every boot since signs `lab` in within 10-20 seconds and
+  locks immediately (a type-2 logon right after boot, then a Winlogon lock
+  notification). The screen looks like a logon screen while an authenticated session
+  already exists behind it, so audio is routed. Set
+  `DisableAutomaticRestartSignOn = 1` to get the plain, silent logon screen back; keep
+  it, and the boot screen is a lock screen with sound.
 - **Multiple monitors are not implemented.** The scene covers only the chosen screen;
   the others are left as Windows has them.
 - **A reboot may show the Windows Spotlight lock screen first** (rotating scenery and
