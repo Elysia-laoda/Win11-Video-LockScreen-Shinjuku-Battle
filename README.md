@@ -1,4 +1,4 @@
-# LogonVideo 1.1
+# LogonVideo 1.2
 
 把 Windows 11 登录界面的背景换成一段视频。
 
@@ -235,6 +235,38 @@ provider: not launching: parked by the emergency stop until 1791712077 ...
 
 ---
 
+**音频子系统 v2（2026-11-19，移植自 AnimeLogon）**
+
+先是一句纠正：1.0 时期“登录界面不可能出声”的结论**不完整**。参考项目
+（`github.com/helloyork/AnimeLogon`，MPL-2.0）v1.0.0 的 `overlay/src/audio.*` 写明——
+**认证前 Windows 只放行 `AudioCategory_SoundEffects` 这一类音频**。1.1 之前本项目用的是
+`CreateMasteringVoice` 的默认类别（`GameEffects`），所以采样被引擎吃掉、到不了设备。
+
+移植进 1.2 的四条（细节见各文件的注释）：
+
+| 来源 | 内容 |
+|---|---|
+| `audio.*` | 主音声改为 `AudioCategory_SoundEffects`；结尾淡入淡出用同一套音量斜坡 |
+| `audio.cpp` | 登录界面没有控制台用户时，用“上次登录时记下的输出设备”（`%ProgramData%\LogonVideo\audio-device`）；有人登录时顺手刷新它 |
+| `soundyield.h` | 别的程序在出声时本音轨让位（设备电平 > −60 dBFS 即让位，安静 3 秒后回来）；本程序没有环回监听者，所以不需要它那套“回声会话”识别 |
+| `soundloop.h` | 循环按视频长度对齐而不是按文件长度（本项目每轮会 flush+seek，漂移不累积，故只记录未实现） |
+
+**用独立探针量出来的（`D:\dshproject\logonvideo\audiotest`，与产品代码无关）**：
+
+| 状态 | 类别 | 设备电平（`IAudioMeterInformation`） |
+|---|---|---|
+| 已登录的锁屏 | `game` | **0.3662** |
+| 已登录的锁屏 | `sound` | **0.5925** |
+| 无人登录的冷登录界面 | `sound` | **0.3662**（设备在渲染） |
+
+探针还暴露了一个测量陷阱：**这个 VM 的输出设备是 VMware 的虚拟声卡，宿主侧的 WASAPI 环回
+能不能听到它，取决于宿主当时默认输出的是哪个物理设备**。2026-11-19 深夜宿主默认输出
+切到蓝牙耳机（A05）且该端点并未真正发声——此时连宿主**自己**播放的 wav 在环回上都是
+数字静音。所以“冷登录界面是否**听得见**”这一条，在宿主换回真正发声的输出设备后还需要
+复测一次；在此之前只能说：设备在渲染，产品日志显示 `category SoundEffects`。
+
+---
+
 ## 已知限制
 
 - **登录界面（认证前）不会有声音，这是环境边界。** 实测：在登录界面同时用
@@ -246,7 +278,8 @@ provider: not launching: parked by the emergency stop until 1791712077 ...
   Windows 自己在登录时响的那一声，正是同一个开关合上的时刻。
   因此**声音只在有已认证会话时出现**。
 
-  判据是“有没有已认证会话”，不是屏幕上的界面叫什么。2026-10-11 用宿主 WASAPI
+  判据有两层：**音频类别**与**有没有已认证会话**。默认类别（GameEffects）只在有会话时出声；
+  `AudioCategory_SoundEffects` 在认证前也能渲染（见上面“音频子系统 v2”一节）。2026-10-11 用宿主 WASAPI
   环回复测过这条：认证前的登录界面在宿主混音器上是**数字静音**（四个回环设备
   peak 0.0 / -180 dBFS，而 guest 内采样数照涨）；同一份代码在已登录的锁屏上是
   peak 0.985 / RMS -7.4 dBFS。

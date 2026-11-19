@@ -1,4 +1,4 @@
-# LogonVideo 1.1 · Video Wallpaper for the Windows 11 Logon Screen
+# LogonVideo 1.2 · Video Wallpaper for the Windows 11 Logon Screen
 
 [简体中文](README.md) | **English**
 
@@ -325,6 +325,37 @@ no polling, no decision branch.
   instance mutex is held by the scene itself (lifetime = scene lifetime) and the
   provider only performs a non-owning `OpenMutex` check.
 - Comments in `.def` files use `;`; `//` produces LNK4017 and is ignored.
+
+**Audio, version 2 (2026-11-19, ported from AnimeLogon)**
+
+A correction first: "sound before sign-in is impossible" was incomplete. The reference
+project (github.com/helloyork/AnimeLogon, MPL-2.0) states in its overlay audio source that
+**Windows lets only `AudioCategory_SoundEffects` through before anybody signs in**. Until
+1.2 this project used the default category (GameEffects), so samples were consumed by the
+engine and never reached the device.
+
+Four ideas were ported: the SoundEffects category with its fades; the output device
+remembered from the last sign-in for the boot screen; yielding the track while another
+program is audible (three quiet seconds before it returns); and looping a track at the
+picture's length rather than the file's (recorded, not implemented: this project seeks both
+streams back to zero each pass, so the drift resets). None of it was copied verbatim; see
+`NOTICE.txt` for the attribution.
+
+Measured with a standalone probe (`D:\dshproject\logonvideo\audiotest`, no product code):
+
+| State | Category | Device meter (`IAudioMeterInformation`) |
+|---|---|---|
+| Signed-in lock screen | `game` | **0.3662** |
+| Signed-in lock screen | `sound` | **0.5925** |
+| Cold logon screen (nobody signed in) | `sound` | **0.3662** (the device is rendering) |
+
+The probe also exposed a measurement trap: this VM's output is VMware's virtual sound
+card, so whether the host-side WASAPI loopback can hear it depends on which physical device
+the host is playing through. On the night of 2026-11-19 the host's default output was a
+Bluetooth headset endpoint that was not actually producing sound -- even the host's own wav
+was digital silence on the loopback. So whether the cold logon screen is *audible* still
+needs one more measurement with a real output device; until then the honest statement is:
+the device renders, and the log says `category SoundEffects`.
 
 ## Known limitations
 

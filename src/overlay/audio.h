@@ -18,6 +18,10 @@
 #include <mfreadwrite.h>
 #include <stdio.h>
 
+// Forward-declared at global scope on purpose: the pointer travels through this header, and a
+// declaration inside the namespace would name a different type from mmdeviceapi.h's.
+struct IMMDevice;
+
 namespace lv {
 
 class AudioPlayer {
@@ -81,6 +85,17 @@ class AudioPlayer {
   float m_endpointVolume = -1.0f;
   int m_endpointMuted = -1;
   ULONGLONG m_lastEndpointCheck = 0;
+
+  // Yielding to other programs' sound (AnimeLogon's soundyield, simplified: this program has no
+  // loopback listener of its own, so there is no echo case to tell apart). Another session on the
+  // output device peaking above -60 dBFS mutes the track; it comes back after three quiet seconds.
+  // HKLM\SOFTWARE\LogonVideo\YieldAudio = 0 turns it off.
+  bool m_yieldEnabled = true;
+  bool m_ducked = false;
+  float m_volume = 0.0f;          // ramped toward 0 (muted/ducked) or 1
+  ULONGLONG m_lastOthersPoll = 0;
+  ULONGLONG m_quietSince = 0;
+  IMMDevice* m_device = nullptr;  // the output device, for looking at its sessions
 
   void* m_engine = nullptr;   // IXAudio2*
   void* m_master = nullptr;   // IXAudio2MasteringVoice*

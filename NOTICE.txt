@@ -62,6 +62,31 @@ No code, assets or data from 1.6.0 are included; the distribution is not
 redistributed and its licence (which forbids reverse engineering) was respected
 -- only its shipped documentation and its public repository were read.
 
+AnimeLogon (2026, MPL-2.0)
+--------------------------
+
+Version 1.2 takes four ideas from github.com/helloyork/AnimeLogon (Mozilla Public
+License 2.0), read at v1.0.0:
+
+  * overlay/src/audio.cpp -- the output voice is created with AudioCategory_SoundEffects,
+    which is the only stream category Windows lets through before anybody signs in. This
+    is the difference between "the engine consumed the samples" and "the samples reached
+    the device", and it is the whole reason sound is possible on a logon screen at all.
+  * overlay/src/audio.cpp -- before sign-in there is no console user, so the default
+    device is the one remembered from the last sign-in rather than the system's own idea
+    of a default.
+  * overlay/src/soundyield.h -- the track steps aside while another program is audible on
+    the device, and returns after a quiet spell. This port keeps the rule and drops the
+    echo-session heuristic, which exists there for its own loopback listeners.
+  * overlay/src/soundloop.h -- looping a track at the picture's length rather than the
+    file's, because an AAC track carries lead-in and padding. Recorded here although this
+    program loops by seeking both streams back to zero, which resets the drift each time.
+
+No AnimeLogon source was copied verbatim: the four items are re-implemented against the
+Media Foundation reader this project already had. If any fragment later turns out to be
+close enough to count as a derivative, MPL-2.0 applies to it file by file, and this notice
+is the place that says so.
+
 
 Media
 -----

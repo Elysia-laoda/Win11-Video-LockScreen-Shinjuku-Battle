@@ -2,7 +2,10 @@
 
 #include "../common/log.h"
 
+#include <wtsapi32.h>
 #include <xaudio2.h>
+// IAudioSessionManager2 and friends, for the yielding below.
+#include <audiopolicy.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
@@ -14,6 +17,9 @@
 #include <stdio.h>
 
 #pragma comment(lib, "xaudio2_8.lib")
+// WTSQueryUserToken: whether anybody is signed in, which decides whose default device matters.
+#pragma comment(lib, "wtsapi32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 namespace lv {
 
@@ -47,6 +53,7 @@ struct EndpointInfo {
   wchar_t name[256] = L"(unknown)";
   float volume = -1.0f;
   int muted = -1;
+  float peak = -1.0f;  // what the device is rendering right now
   bool resolved = false;
 };
 
@@ -118,10 +125,171 @@ EndpointInfo QueryRenderEndpoint(bool fixVolume) {
     Log(kChannel, L"audio endpoint: IAudioEndpointVolume unavailable; cannot read or set volume");
   }
 
+  // The device's own meter: what it is actually rendering. It is the one reading that tells
+  // "the engine consumed the samples" apart from "the samples reached the device".
+  IAudioMeterInformation* meter = nullptr;
+  if (SUCCEEDED(device->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr,
+                                 (void**)&meter)) &&
+      meter) {
+    meter->GetPeakValue(&info.peak);
+    meter->Release();
+  }
+
   device->Release();
   enumerator->Release();
   info.resolved = true;
   return info;
+}
+
+// --- which device, and whether somebody else is talking ----------------------
+//
+// Ideas taken from AnimeLogon's overlay audio (MPL-2.0, credited in NOTICE.txt):
+//
+//   * Before anybody signs in there is no console user, and SYSTEM's own idea of a default
+//     device means nothing there. The device the user was last heard on is remembered, and the
+//     boot screen uses that one.
+//   * The video's track steps aside while another program is making sound, and comes back after
+//     a quiet spell.
+//
+// The remembering half is what a logon-screen process cannot otherwise know; the yielding half
+// is what keeps a lock screen from talking over somebody's music.
+
+bool NobodySignedIn() {
+  const DWORD session = WTSGetActiveConsoleSessionId();
+  if (session == 0xFFFFFFFF) return true;
+  HANDLE token = nullptr;
+  if (WTSQueryUserToken(session, &token)) {
+    CloseHandle(token);
+    return false;
+  }
+  return GetLastError() == ERROR_NO_TOKEN;
+}
+
+bool RememberedPath(wchar_t* out, size_t cch) {
+  wchar_t dir[MAX_PATH] = {};
+  if (!GetDataDir(dir, MAX_PATH)) return false;
+  return swprintf_s(out, cch, L"%s\\audio-device", dir) > 0;
+}
+
+void ReadRemembered(wchar_t* out, size_t cch) {
+  out[0] = 0;
+  wchar_t path[MAX_PATH] = {};
+  if (!RememberedPath(path, MAX_PATH)) return;
+  HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return;
+  char utf8[1024] = {};
+  DWORD got = 0;
+  if (ReadFile(file, utf8, sizeof(utf8) - 1, &got, nullptr) && got > 0) {
+    MultiByteToWideChar(CP_UTF8, 0, utf8, (int)got, out, (int)cch - 1);
+  }
+  CloseHandle(file);
+}
+
+void WriteRemembered(const wchar_t* id) {
+  if (!id || !*id) return;
+  wchar_t path[MAX_PATH] = {};
+  if (!RememberedPath(path, MAX_PATH)) return;
+  char utf8[1024] = {};
+  const int bytes = WideCharToMultiByte(CP_UTF8, 0, id, -1, utf8, sizeof(utf8), nullptr, nullptr);
+  if (bytes <= 1) return;
+  HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return;
+  DWORD written = 0;
+  WriteFile(file, utf8, (DWORD)(bytes - 1), &written, nullptr);
+  CloseHandle(file);
+}
+
+bool DeviceActive(const wchar_t* id) {
+  if (!id || !*id) return false;
+  IMMDeviceEnumerator* enumerator = nullptr;
+  if (FAILED(CoCreateInstance(kMmDeviceEnumerator, nullptr, CLSCTX_ALL,
+                              __uuidof(IMMDeviceEnumerator), (void**)&enumerator)) ||
+      !enumerator) {
+    return false;
+  }
+  IMMDevice* device = nullptr;
+  DWORD state = 0;
+  const bool active = SUCCEEDED(enumerator->GetDevice(id, &device)) && device &&
+                      SUCCEEDED(device->GetState(&state)) && state == DEVICE_STATE_ACTIVE;
+  if (device) device->Release();
+  enumerator->Release();
+  return active;
+}
+
+IMMDevice* OpenRenderDevice(const wchar_t* id) {
+  IMMDeviceEnumerator* enumerator = nullptr;
+  if (FAILED(CoCreateInstance(kMmDeviceEnumerator, nullptr, CLSCTX_ALL,
+                              __uuidof(IMMDeviceEnumerator), (void**)&enumerator)) ||
+      !enumerator) {
+    return nullptr;
+  }
+  IMMDevice* device = nullptr;
+  if (id && *id) {
+    enumerator->GetDevice(id, &device);
+  } else {
+    enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+  }
+  enumerator->Release();
+  return device;
+}
+
+// Is a program other than this one audible on the device right now? Windows' own system sounds
+// do not count, and neither does a session that is open but silent.
+bool OthersAudible(IMMDevice* device, DWORD selfPid, wchar_t* who, size_t cch) {
+  if (cch) who[0] = 0;
+  if (!device) return false;
+  IAudioSessionManager2* manager = nullptr;
+  IAudioSessionEnumerator* sessions = nullptr;
+  int count = 0;
+  if (FAILED(device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                              (void**)&manager)) ||
+      !manager || FAILED(manager->GetSessionEnumerator(&sessions)) || !sessions ||
+      FAILED(sessions->GetCount(&count))) {
+    if (sessions) sessions->Release();
+    if (manager) manager->Release();
+    return false;
+  }
+  bool audible = false;
+  for (int i = 0; i < count && !audible; ++i) {
+    IAudioSessionControl* control = nullptr;
+    if (FAILED(sessions->GetSession(i, &control)) || !control) continue;
+    IAudioSessionControl2* control2 = nullptr;
+    if (SUCCEEDED(control->QueryInterface(IID_PPV_ARGS(&control2))) && control2) {
+      if (control2->IsSystemSoundsSession() != S_OK) {
+        DWORD pid = 0;
+        if (control2->GetProcessId(&pid) != S_OK) pid = 0;
+        if (pid != selfPid) {
+          AudioSessionState state = AudioSessionStateInactive;
+          IAudioMeterInformation* meter = nullptr;
+          float peak = 0.0f;
+          if (SUCCEEDED(control->GetState(&state)) && state == AudioSessionStateActive &&
+              SUCCEEDED(control->QueryInterface(IID_PPV_ARGS(&meter))) && meter &&
+              SUCCEEDED(meter->GetPeakValue(&peak)) && peak > 0.001f) {
+            audible = true;
+            if (cch) swprintf_s(who, cch, L"pid %lu peak %.3f", pid, peak);
+          }
+          if (meter) meter->Release();
+        }
+      }
+      control2->Release();
+    }
+    control->Release();
+  }
+  if (sessions) sessions->Release();
+  if (manager) manager->Release();
+  return audible;
+}
+
+bool YieldEnabled() {
+  DWORD value = 1;
+  DWORD cb = sizeof(value);
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\LogonVideo", L"YieldAudio",
+                   RRF_RT_REG_DWORD, nullptr, &value, &cb) == ERROR_SUCCESS) {
+    return value != 0;
+  }
+  return true;
 }
 
 }  // namespace
@@ -262,9 +430,26 @@ bool AudioPlayer::Start(IMFSourceReader* reader, bool muted) {
   }
   m_engine = engine;
 
-  const EndpointInfo endpoint = QueryRenderEndpoint(/*fixVolume=*/true);
-  Log(kChannel, L"audio endpoint in use: '%s' id=%s volume=%.2f muted=%d", endpoint.name,
-      endpoint.id[0] ? endpoint.id : L"(none)", endpoint.volume, endpoint.muted);
+  EndpointInfo endpoint = QueryRenderEndpoint(/*fixVolume=*/true);
+
+  // Whose default device is the meaningful one depends on whether anybody is signed in.
+  // Before sign-in there is no console user, so the device last heard from is used; once
+  // somebody is signed in (the lock screen), theirs is also remembered for the next boot.
+  if (NobodySignedIn()) {
+    wchar_t remembered[512] = {};
+    ReadRemembered(remembered, ARRAYSIZE(remembered));
+    if (remembered[0] && DeviceActive(remembered)) {
+      wcsncpy_s(endpoint.id, remembered, _TRUNCATE);
+      Log(kChannel,
+          L"audio: nobody is signed in; using the device remembered from the last sign-in");
+    }
+  } else if (endpoint.id[0]) {
+    WriteRemembered(endpoint.id);
+  }
+
+  Log(kChannel, L"audio endpoint in use: '%s' id=%s volume=%.2f muted=%d peak=%.4f",
+      endpoint.name, endpoint.id[0] ? endpoint.id : L"(none)", endpoint.volume, endpoint.muted,
+      endpoint.peak);
   wcsncpy_s(m_endpointId, endpoint.id, _TRUNCATE);
   m_endpointVolume = endpoint.volume;
   m_endpointMuted = endpoint.muted;
@@ -275,13 +460,19 @@ bool AudioPlayer::Start(IMFSourceReader* reader, bool muted) {
   // are not necessarily the same device, and only one of them reaches speakers
   // -- which is the shape of the "consumed every sample, nothing audible"
   // symptom. If the explicit id is refused, fall back rather than fail.
+  // AudioCategory_SoundEffects, not the default (GameEffects): before anybody signs in,
+  // Windows lets only the SoundEffects category through to the speakers. AnimeLogon's audio.h
+  // states the same fact, and it is what makes a the logon screen audible at all -- with the
+  // default category the samples are consumed by the engine and never reach the speakers.
   const wchar_t* deviceId = endpoint.id[0] ? endpoint.id : nullptr;
-  hr = engine->CreateMasteringVoice(&master, 0, 0, 0, deviceId);
+  hr = engine->CreateMasteringVoice(&master, 0, 0, 0, deviceId, nullptr,
+                                    AudioCategory_SoundEffects);
   if (FAILED(hr)) {
     Log(kChannel, L"audio: CreateMasteringVoice(explicit id) failed hr=0x%08X; using process default",
         (unsigned)hr);
     m_endpointId[0] = 0;
-    hr = engine->CreateMasteringVoice(&master);
+    hr = engine->CreateMasteringVoice(&master, 0, 0, 0, nullptr, nullptr,
+                                      AudioCategory_SoundEffects);
   }
   if (FAILED(hr)) {
     swprintf_s(m_status, L"CreateMasteringVoice failed hr=0x%08X (no output device?)",
@@ -308,11 +499,19 @@ bool AudioPlayer::Start(IMFSourceReader* reader, bool muted) {
   m_voice = voice;
   voice->Start(0);
 
-  if (muted) {
-    // Volume zero rather than a skipped pipeline: the decode path stays under
-    // test, so "muted" and "broken" cannot be confused in the log.
-    voice->SetVolume(0.0f);
-  }
+  // Start silent and let Pump's ramp bring the track up. A track that begins at full volume
+  // clicks, and the same ramp is what honours --mute and the yielding below.
+  m_volume = 0.0f;
+  voice->SetVolume(0.0f);
+
+  // The device again, this time for looking at its sessions (who else is audible).
+  m_device = OpenRenderDevice(m_endpointId[0] ? m_endpointId : nullptr);
+  m_yieldEnabled = YieldEnabled();
+  m_ducked = false;
+  m_quietSince = 0;
+  m_lastOthersPoll = 0;
+  Log(kChannel, L"audio: category SoundEffects; yielding to other programs %s",
+      m_yieldEnabled ? L"on" : L"off");
 
   m_active = true;
   swprintf_s(m_status, L"playing %uch %uHz %ubit%s", channels, rate, bits,
