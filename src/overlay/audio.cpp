@@ -778,6 +778,40 @@ void AudioPlayer::Pump(LONGLONG videoTimestampMs) {
     }
     sample->Release();
   }
+
+  // The output's own level: the fade-in at the start of a track, the fade-out at the loop point,
+  // and the yield to another program's sound. Ramped rather than stepped so it does not click.
+  // Without this block the voice stays at the zero it was created with and the scene plays in
+  // silence -- which is what every version since 1.2 did until the host's loopback was measured
+  // against a probe that plays at full volume.
+  if (m_yieldEnabled && now - m_lastOthersPoll >= 200) {
+    m_lastOthersPoll = now;
+    wchar_t who[128] = {};
+    const bool others = OthersAudible(static_cast<IMMDevice*>(m_device), GetCurrentProcessId(),
+                                      who, ARRAYSIZE(who));
+    if (others && !m_ducked) {
+      m_ducked = true;
+      m_quietSince = 0;
+      Log(kChannel, L"audio: steps aside while %s is playing",
+          who[0] ? who : L"another program");
+    } else if (!others && m_ducked) {
+      if (!m_quietSince) m_quietSince = now;
+      if (now - m_quietSince >= 3000) {
+        m_ducked = false;
+        m_quietSince = 0;
+        Log(kChannel, L"audio: comes back after three quiet seconds");
+      }
+    }
+  }
+
+  const float target = (m_muted || m_ducked) ? 0.0f : 1.0f;
+  if (m_volume < target) {
+    m_volume = (target - m_volume <= 0.05f) ? target : m_volume + 0.05f;
+    voice->SetVolume(m_volume);
+  } else if (m_volume > target) {
+    m_volume = (m_volume - target <= 0.05f) ? target : m_volume - 0.05f;
+    voice->SetVolume(m_volume);
+  }
 }
 
 void AudioPlayer::Flush() {

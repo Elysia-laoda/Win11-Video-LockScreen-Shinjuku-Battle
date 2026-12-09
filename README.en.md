@@ -352,19 +352,28 @@ Measured with a standalone probe (`D:\dshproject\logonvideo\audiotest`, no produ
 | Signed-in lock screen | `sound` | **0.5925** |
 | Cold logon screen (nobody signed in) | `sound` | **0.3662** (the device is rendering) |
 
-**A re-measurement on 2026-12-09 changed the picture.** With a usable output device (the
-host's internal Realtek speakers, volume 0.26, unmuted) and the VM restarted so its virtual
-sound card rebinds, the measuring chain was validated first: a 440 Hz tone played on the host
-reads **peak 0.36624 / RMS −13.5 dBFS** on the loopback. The same chain, while the scene
-plays at the cold logon screen, reads **peak 3e-05 / −99.7 dBFS** -- nothing.
+**2026-12-09: the answer, after being wrong twice.** The first implementation of this audio
+design set the output voice to zero when it opened and never faded it in -- `Pump()` was
+missing the volume ramp. From 1.2 onward the scene was therefore playing in silence: the
+engine consumed samples, the device meter moved, the log said `audio: playing`, and the
+speakers heard nothing. The same day had a second disturbance: VMware was sending the VM's
+audio to a **ToDesk virtual audio endpoint**, so the host's speakers measured nothing either.
 
-So the category is necessary but not sufficient: in this VM the samples are rendered (the
-guest's device meter moves) and yet nothing reaches the host. Windows' gate on this build may
-be stricter than "the category", or VMware's virtual sound card does not forward audio from a
-session with nobody signed in. The same VM measured −7.4 dBFS on a signed-in lock screen in
-October, so the machinery itself is not the problem; the remaining suspect (December 2026) is
-the VM's outbound audio routing: VMware's own log shows it enumerating the Realtek speakers
-and a **ToDesk virtual audio device**, and nothing arrives on either capture endpoint.
+With both corrected (host card specified in the VM's settings, volume ramp in place), measured
+on the host's internal speakers:
+
+| State | Host loopback |
+|---|---|
+| Signed-in lock screen | peak **0.43668** / RMS −24.4 dBFS |
+| **Cold logon screen, nobody signed in** | peak **0.98509** / RMS **−7.66 dBFS**, re-measured over 25 s at RMS −7.19 dBFS |
+| Host 440 Hz tone (chain check) | peak 0.36624 / RMS −13.5 dBFS |
+
+So the logon screen does have sound, and the three requirements are: the SoundEffects
+category, a volume that actually rises, and a VM whose audio reaches the speakers. The first
+two are this project's code, the third is the environment. The three earlier negatives also
+make a useful rule: **"the device is rendering" and "it can be heard" are different claims**, and
+only an external loopback settles the second one.
+
 
 **Device loss and recovery (measured 2026-12-09):** stopping the guest's audio service while
 the scene plays gives
