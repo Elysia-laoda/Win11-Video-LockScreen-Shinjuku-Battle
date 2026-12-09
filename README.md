@@ -250,6 +250,7 @@ provider: not launching: parked by the emergency stop until 1791712077 ...
 | `audio.cpp` | 登录界面没有控制台用户时，用“上次登录时记下的输出设备”（`%ProgramData%\LogonVideo\audio-device`）；有人登录时顺手刷新它 |
 | `soundyield.h` | 别的程序在出声时本音轨让位（设备电平 > −60 dBFS 即让位，安静 3 秒后回来）；本程序没有环回监听者，所以不需要它那套“回声会话”识别 |
 | `soundloop.h` | 循环按视频长度对齐而不是按文件长度（本项目每轮会 flush+seek，漂移不累积，故只记录未实现） |
+| `audio.h`（v1.2.0） | 输出设备断开后自动接回：看门狗发现采样不再前进即重开输出，每 2 秒重试；重开后丢弃落后于画面的音频，从当前画面位置接上 |
 
 **用独立探针量出来的（`D:\dshproject\logonvideo\audiotest`，与产品代码无关）**：
 
@@ -259,11 +260,30 @@ provider: not launching: parked by the emergency stop until 1791712077 ...
 | 已登录的锁屏 | `sound` | **0.5925** |
 | 无人登录的冷登录界面 | `sound` | **0.3662**（设备在渲染） |
 
-探针还暴露了一个测量陷阱：**这个 VM 的输出设备是 VMware 的虚拟声卡，宿主侧的 WASAPI 环回
-能不能听到它，取决于宿主当时默认输出的是哪个物理设备**。2026-11-19 深夜宿主默认输出
-切到蓝牙耳机（A05）且该端点并未真正发声——此时连宿主**自己**播放的 wav 在环回上都是
-数字静音。所以“冷登录界面是否**听得见**”这一条，在宿主换回真正发声的输出设备后还需要
-复测一次；在此之前只能说：设备在渲染，产品日志显示 `category SoundEffects`。
+**2026-12-09 的复核结论（重要）**：换了可用的输出设备（宿主内置 Realtek 扬声器，音量 0.26、
+未静音）并重启 VM 让它重新绑定虚拟声卡之后，测量链本身先做了对照——宿主播 440 Hz，
+环回 peak **0.36624 / RMS −13.5 dBFS**（说明尺子是好的）；同一时刻冷登录界面上的场景：
+环回 **peak 3e-05 / −99.7 dBFS**，即**听不见**。也就是说：
+
+- 类别这一条**没有**在本机 VM 环境里让声音走出登录界面；guest 内的设备电平显示它在渲染，
+  但宿主侧收不到。可能的原因有二：Windows 在该构建上的闸门比“类别”更严，或 VMware 的虚拟
+  声卡不从“无人登录的会话”转发音频。本机没有第二台真机可以区分这两者。
+- **已登录的锁屏**仍然可听（2026-10-11 环回 −7.4 dBFS），这一条没变。
+
+所以诚实的表述是：`AudioCategory_SoundEffects` 是**必要条件**（没有它连渲染都不出），但不是
+充分条件；在本机 VM 上，“认证前的登录界面能听见”**仍未实现**。移植它的价值在于三点已实测的
+行为：类别正确、设备断开能自动接回（见下）、以及别的程序出声时让位。
+
+**设备断开/接回（2026-12-09 实测）**：在冷登录界面运行时停掉 guest 的音频服务，日志给出
+
+```
+audio: the output stopped consuming samples (played=3142126); reopening it
+audio endpoint: no default render endpoint hr=0x80070490        (每 2 秒重试)
+audio: output reopened on '扬声器 (High Definition Audio Device)'; the track resumes at the picture
+audio: caught up with the picture at 84404 ms
+```
+
+重开输出、丢弃落后音频、从当前画面位置接上——三条都在日志里。
 
 ---
 
@@ -279,7 +299,9 @@ provider: not launching: parked by the emergency stop until 1791712077 ...
   因此**声音只在有已认证会话时出现**。
 
   判据有两层：**音频类别**与**有没有已认证会话**。默认类别（GameEffects）只在有会话时出声；
-  `AudioCategory_SoundEffects` 在认证前也能渲染（见上面“音频子系统 v2”一节）。2026-10-11 用宿主 WASAPI
+  `AudioCategory_SoundEffects` 在认证前也能渲染（见上面“音频子系统 v2”一节）。但 2026-12-09
+  的复测表明：在本机 VM 上，即使类别正确、设备可用，认证前的登录界面仍然**听不见**（渲染在，
+  声音没走出去）。所以这一条现状是“渲染得到、听不见”，不是已经解决。2026-10-11 用宿主 WASAPI
   环回复测过这条：认证前的登录界面在宿主混音器上是**数字静音**（四个回环设备
   peak 0.0 / -180 dBFS，而 guest 内采样数照涨）；同一份代码在已登录的锁屏上是
   peak 0.985 / RMS -7.4 dBFS。

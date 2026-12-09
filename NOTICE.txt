@@ -78,6 +78,11 @@ License 2.0), read at v1.0.0:
   * overlay/src/soundyield.h -- the track steps aside while another program is audible on
     the device, and returns after a quiet spell. This port keeps the rule and drops the
     echo-session heuristic, which exists there for its own loopback listeners.
+  * overlay/src/audio.h (1.2.0) -- an output that goes away while it plays is opened afresh,
+    and what was playing starts again from where the picture is. This program's audio reads
+    from the same Media Foundation reader as its video, so the port does not seek: it reads
+    ahead and drops what the device would have played behind the picture until the two line
+    up again.
   * overlay/src/soundloop.h -- looping a track at the picture's length rather than the
     file's, because an AAC track carries lead-in and padding. Recorded here although this
     program loops by seeking both streams back to zero, which resets the drift each time.

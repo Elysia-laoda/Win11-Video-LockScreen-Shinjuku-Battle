@@ -90,6 +90,22 @@ class AudioPlayer {
   // loopback listener of its own, so there is no echo case to tell apart). Another session on the
   // output device peaking above -60 dBFS mutes the track; it comes back after three quiet seconds.
   // HKLM\SOFTWARE\LogonVideo\YieldAudio = 0 turns it off.
+  // An output that goes away while it plays -- a headset that drops, a display's speakers
+  // as it sleeps, a device pulled out -- is opened afresh, and the track carries on from
+  // where the picture is then. AnimeLogon's audio.h does the same for its logon screen;
+  // with the device simply gone, this scene would stay silent for the rest of the run.
+  bool m_haveStream = false;        // the file has an audio stream (as opposed to none)
+  bool m_deviceGone = false;        // the output was lost and is being retried
+  bool m_aligning = false;          // discarding audio until it catches up with the picture
+  LONGLONG m_alignTargetMs = 0;
+  ULONGLONG m_nextReopen = 0;
+  unsigned long long m_lastSamplesPlayed = 0;
+  ULONGLONG m_lastSamplesTick = 0;
+  WAVEFORMATEX m_wfx = {};          // to recreate the source voice on a new device
+
+  void DropOutput();
+  bool ReopenOutput(LONGLONG pictureMs);
+
   bool m_yieldEnabled = true;
   bool m_ducked = false;
   float m_volume = 0.0f;          // ramped toward 0 (muted/ducked) or 1

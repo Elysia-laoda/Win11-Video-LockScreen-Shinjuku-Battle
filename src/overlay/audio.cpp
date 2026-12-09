@@ -413,6 +413,10 @@ bool AudioPlayer::Start(IMFSourceReader* reader, bool muted) {
   wfx.nBlockAlign = (WORD)(channels * bits / 8);
   wfx.nAvgBytesPerSec = rate * wfx.nBlockAlign;
   m_avgBytesPerSec = wfx.nAvgBytesPerSec;
+  m_wfx = wfx;
+  m_haveStream = true;
+  m_deviceGone = false;
+  m_aligning = false;
 
   // First Start() only: a playlist calls this once per file, and a second
   // InitializeCriticalSection on the same object is undefined.
@@ -510,6 +514,8 @@ bool AudioPlayer::Start(IMFSourceReader* reader, bool muted) {
   m_ducked = false;
   m_quietSince = 0;
   m_lastOthersPoll = 0;
+  m_lastSamplesPlayed = 0;
+  m_lastSamplesTick = GetTickCount64();
   Log(kChannel, L"audio: category SoundEffects; yielding to other programs %s",
       m_yieldEnabled ? L"on" : L"off");
 
@@ -520,13 +526,111 @@ bool AudioPlayer::Start(IMFSourceReader* reader, bool muted) {
   return true;
 }
 
+// Destroys everything that belongs to an output device, keeping what is needed to play the
+// stream again: the reader, the stream index and the format.
+void AudioPlayer::DropOutput() {
+  if (m_voice) {
+    static_cast<IXAudio2SourceVoice*>(m_voice)->DestroyVoice();
+    m_voice = nullptr;
+  }
+  if (m_master) {
+    static_cast<IXAudio2MasteringVoice*>(m_master)->DestroyVoice();
+    m_master = nullptr;
+  }
+  if (m_engine) {
+    static_cast<IXAudio2*>(m_engine)->Release();
+    m_engine = nullptr;
+  }
+  delete static_cast<VoiceCallback*>(m_callback);
+  m_callback = nullptr;
+  if (m_device) {
+    m_device->Release();
+    m_device = nullptr;
+  }
+  ReleaseAll();
+  m_active = false;
+  m_queuedMs = 0;
+  m_volume = 0.0f;
+  wcscpy_s(m_status, L"output lost; reopening");
+}
+
+// Opens whatever the output is now and starts the same stream on it, from where the picture is.
+// Called from Pump every couple of seconds while the output is gone.
+bool AudioPlayer::ReopenOutput(LONGLONG pictureMs) {
+  EndpointInfo endpoint = QueryRenderEndpoint(/*fixVolume=*/true);
+  if (!endpoint.resolved) return false;
+  if (NobodySignedIn()) {
+    wchar_t remembered[512] = {};
+    ReadRemembered(remembered, ARRAYSIZE(remembered));
+    if (remembered[0] && DeviceActive(remembered)) wcsncpy_s(endpoint.id, remembered, _TRUNCATE);
+  } else if (endpoint.id[0]) {
+    WriteRemembered(endpoint.id);
+  }
+  wcsncpy_s(m_endpointId, endpoint.id, _TRUNCATE);
+  m_endpointVolume = endpoint.volume;
+  m_endpointMuted = endpoint.muted;
+
+  IXAudio2* engine = nullptr;
+  if (FAILED(XAudio2Create(&engine, 0, XAUDIO2_DEFAULT_PROCESSOR)) || !engine) return false;
+  const wchar_t* deviceId = endpoint.id[0] ? endpoint.id : nullptr;
+  IXAudio2MasteringVoice* master = nullptr;
+  HRESULT hr = engine->CreateMasteringVoice(&master, 0, 0, 0, deviceId, nullptr,
+                                            AudioCategory_SoundEffects);
+  if (FAILED(hr)) {
+    hr = engine->CreateMasteringVoice(&master, 0, 0, 0, nullptr, nullptr,
+                                      AudioCategory_SoundEffects);
+  }
+  if (FAILED(hr) || !master) {
+    engine->Release();
+    return false;
+  }
+  VoiceCallback* cb = new (std::nothrow) VoiceCallback(this);
+  IXAudio2SourceVoice* voice = nullptr;
+  if (!cb || FAILED(engine->CreateSourceVoice(&voice, &m_wfx, 0, XAUDIO2_DEFAULT_FREQ_RATIO, cb))) {
+    if (voice) voice->DestroyVoice();
+    delete cb;
+    master->DestroyVoice();
+    engine->Release();
+    return false;
+  }
+  voice->Start(0);
+  voice->SetVolume(0.0f);
+  m_engine = engine;
+  m_master = master;
+  m_callback = cb;
+  m_voice = voice;
+  m_device = OpenRenderDevice(m_endpointId[0] ? m_endpointId : nullptr);
+  m_active = true;
+  m_deviceGone = false;
+  m_volume = 0.0f;
+  m_queuedMs = 0;
+  m_lastSamplesPlayed = 0;
+  m_lastSamplesTick = GetTickCount64();
+  m_aligning = true;
+  m_alignTargetMs = pictureMs;
+  swprintf_s(m_status, L"reopened on '%s'", endpoint.name);
+  Log(kChannel, L"audio: output reopened on '%s' (id=%s); the track resumes at the picture",
+      endpoint.name, endpoint.id[0] ? endpoint.id : L"(none)");
+  return true;
+}
 void AudioPlayer::Pump(LONGLONG videoTimestampMs) {
-  // The video's presentation time is not what bounds the queue: the queue's own
-  // depth does, and it is measured in milliseconds of submitted audio, which is
-  // the same unit. The parameter is kept because the caller is the frame loop
-  // and a future drift correction will need it -- see the sync line in the log.
-  (void)videoTimestampMs;
-  if (!m_active || !m_reader) return;
+  if (!m_reader) return;
+
+  // The output went away: try again every couple of seconds, and when it comes back the track
+  // picks up from where the picture is then (the alignment below). A headset that drops, a
+  // display's speakers falling asleep and a device pulled out all look like this, and without
+  // the retry the scene would stay silent for the rest of the run -- which is exactly what
+  // happened here when a Bluetooth headset went away.
+  if (!m_active) {
+    if (m_deviceGone && m_haveStream) {
+      const ULONGLONG nowTick = GetTickCount64();
+      if (nowTick >= m_nextReopen) {
+        m_nextReopen = nowTick + 2000;
+        ReopenOutput(videoTimestampMs);
+      }
+    }
+    return;
+  }
 
   IXAudio2SourceVoice* voice = static_cast<IXAudio2SourceVoice*>(m_voice);
   if (!voice) return;
@@ -552,6 +656,22 @@ void AudioPlayer::Pump(LONGLONG videoTimestampMs) {
     }
   }
 
+  // A device that has stopped consuming samples is gone even when XAudio2 reported no
+  // error: the queue fills, SamplesPlayed stops moving, and the picture carries on alone.
+  const unsigned long long played = samplesPlayed();
+  if (m_queuedMs > 0 && played == m_lastSamplesPlayed && now - m_lastSamplesTick > 3000) {
+    Log(kChannel, L"audio: the output stopped consuming samples (played=%llu); reopening it",
+        played);
+    DropOutput();
+    m_deviceGone = true;
+    m_nextReopen = now + 2000;
+    return;
+  }
+  if (played != m_lastSamplesPlayed) {
+    m_lastSamplesPlayed = played;
+    m_lastSamplesTick = now;
+  }
+
   // Read only as far as the video's clock justifies. Audio packets are shorter
   // than video frames, so in the steady state this reads a couple of packets
   // per frame; it is the video that sets the pace.
@@ -572,6 +692,18 @@ void AudioPlayer::Pump(LONGLONG videoTimestampMs) {
       break;  // wait for Flush() at the loop point
     }
     if (!sample) break;
+
+    // After a reopen the stream is wherever it left off while the picture kept going.
+    // Discard what would play behind the picture until the two line up again.
+    if (m_aligning) {
+      const long long sampleMs = timestamp / 10000;
+      if (sampleMs + kAheadMs < m_alignTargetMs) {
+        sample->Release();
+        continue;
+      }
+      m_aligning = false;
+      Log(kChannel, L"audio: caught up with the picture at %lld ms", sampleMs);
+    }
 
     IMFMediaBuffer* buffer = nullptr;
     if (SUCCEEDED(sample->GetBufferByIndex(0, &buffer))) {
@@ -602,7 +734,8 @@ void AudioPlayer::Pump(LONGLONG videoTimestampMs) {
           xb.AudioBytes = cb;
           xb.pAudioData = chunk->data;
           xb.pContext = chunk;
-          if (SUCCEEDED(voice->SubmitSourceBuffer(&xb))) {
+          const HRESULT submit = voice->SubmitSourceBuffer(&xb);
+          if (SUCCEEDED(submit)) {
             m_queuedMs += chunk->ms;
             m_submitted++;
             m_headPositionMs = timestamp / 10000;
@@ -624,6 +757,17 @@ void AudioPlayer::Pump(LONGLONG videoTimestampMs) {
           } else {
             delete[] chunk->data;
             delete chunk;
+            // Any submit failure means this voice no longer reaches an output; reopen
+            // rather than keep feeding a dead voice.
+            Log(kChannel, L"audio: SubmitSourceBuffer failed hr=0x%08X; reopening the output",
+                (unsigned)submit);
+            buffer->Unlock();
+            buffer->Release();
+            sample->Release();
+            DropOutput();
+            m_deviceGone = true;
+            m_nextReopen = GetTickCount64() + 2000;
+            return;
           }
         } else {
           if (chunk) delete chunk;

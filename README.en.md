@@ -334,9 +334,12 @@ project (github.com/helloyork/AnimeLogon, MPL-2.0) states in its overlay audio s
 1.2 this project used the default category (GameEffects), so samples were consumed by the
 engine and never reached the device.
 
-Four ideas were ported: the SoundEffects category with its fades; the output device
+Five ideas were ported: the SoundEffects category with its fades; the output device
 remembered from the last sign-in for the boot screen; yielding the track while another
-program is audible (three quiet seconds before it returns); and looping a track at the
+program is audible (three quiet seconds before it returns); an output that goes away being
+opened afresh (a watchdog notices samples no longer being consumed and reopens every two
+seconds, audio behind the picture discarded until the two line up -- measured on 2026-12-09
+by stopping the guest's audio service and starting it again); and looping a track at the
 picture's length rather than the file's (recorded, not implemented: this project seeks both
 streams back to zero each pass, so the drift resets). None of it was copied verbatim; see
 `NOTICE.txt` for the attribution.
@@ -348,6 +351,30 @@ Measured with a standalone probe (`D:\dshproject\logonvideo\audiotest`, no produ
 | Signed-in lock screen | `game` | **0.3662** |
 | Signed-in lock screen | `sound` | **0.5925** |
 | Cold logon screen (nobody signed in) | `sound` | **0.3662** (the device is rendering) |
+
+**A re-measurement on 2026-12-09 changed the picture.** With a usable output device (the
+host's internal Realtek speakers, volume 0.26, unmuted) and the VM restarted so its virtual
+sound card rebinds, the measuring chain was validated first: a 440 Hz tone played on the host
+reads **peak 0.36624 / RMS −13.5 dBFS** on the loopback. The same chain, while the scene
+plays at the cold logon screen, reads **peak 3e-05 / −99.7 dBFS** -- nothing.
+
+So the category is necessary but not sufficient: in this VM the samples are rendered (the
+guest's device meter moves) and yet nothing reaches the host. Windows' gate on this build may
+be stricter than "the category", or VMware's virtual sound card does not forward audio from a
+session with nobody signed in. The same VM measured −7.4 dBFS on a signed-in lock screen in
+October, so the machinery itself is not the problem; the remaining suspect (December 2026) is
+the VM's outbound audio routing: VMware's own log shows it enumerating the Realtek speakers
+and a **ToDesk virtual audio device**, and nothing arrives on either capture endpoint.
+
+**Device loss and recovery (measured 2026-12-09):** stopping the guest's audio service while
+the scene plays gives
+
+```
+audio: the output stopped consuming samples (played=3142126); reopening it
+audio endpoint: no default render endpoint hr=0x80070490        (retries every 2 s)
+audio: output reopened on '...'; the track resumes at the picture
+audio: caught up with the picture at 84404 ms
+```
 
 The probe also exposed a measurement trap: this VM's output is VMware's virtual sound
 card, so whether the host-side WASAPI loopback can hear it depends on which physical device
